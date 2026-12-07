@@ -30,6 +30,10 @@ a:focus-visible, button:focus-visible { outline: 3px solid #d98d37; outline-offs
 .search-input { width: 100%; min-height: 44px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); color: var(--ink); font: inherit; }
 .search-input:focus { outline: 3px solid #d98d37; outline-offset: 2px; background: var(--surface); }
 .original-content-box { margin-top: 10px; padding: 14px 16px; border: 1px solid var(--line); border-left: 3px solid var(--muted); border-radius: 6px; background: var(--surface); }
+.school-links-bar { display: flex; flex-wrap: wrap; gap: 10px; margin: 18px 0 0; }
+.school-quick-link { display: inline-flex; align-items: center; min-height: 40px; padding: 7px 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--accent-dark); font-weight: 700; text-decoration: none; }
+.school-quick-link:hover { background: #ece9e2; }
+.school-topic-toolbar { flex-wrap: wrap; margin-top: 16px; }
 h1, h2, h3, p { margin-top: 0; }
 h1 { margin-bottom: 4px; font-size: 1.8rem; line-height: 1.3; letter-spacing: -.025em; }
 h2 { margin-bottom: 0; font-size: 1.25rem; line-height: 1.4; }

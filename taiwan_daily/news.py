@@ -120,19 +120,19 @@ def _normal_url(url: str) -> str:
 
 
 class _SourcePageParser(HTMLParser):
-    """Extract clean article paragraphs from HTML while skipping boilerplate tags."""
+    """Extract clean article blocks (p, h1-h6, li, td) while skipping boilerplate tags."""
 
     _SKIP_TAGS = frozenset(
         {"script", "style", "noscript", "nav", "header", "footer", "aside", "form", "svg", "iframe"}
     )
     _CONTAINER_TAGS = frozenset({"article", "main"})
+    _BLOCK_TAGS = frozenset({"p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "td"})
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
         self._container_depth = 0
-        self._in_p = False
-        self._buffer: list[str] = []
+        self._block_stack: list[tuple[str, list[str]]] = []
         self.container_paragraphs: list[str] = []
         self.body_paragraphs: list[str] = []
 
@@ -145,9 +145,8 @@ class _SourcePageParser(HTMLParser):
             return
         if lower in self._CONTAINER_TAGS:
             self._container_depth += 1
-        elif lower == "p":
-            self._in_p = True
-            self._buffer = []
+        elif lower in self._BLOCK_TAGS:
+            self._block_stack.append((lower, []))
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
@@ -159,18 +158,20 @@ class _SourcePageParser(HTMLParser):
             return
         if lower in self._CONTAINER_TAGS and self._container_depth > 0:
             self._container_depth -= 1
-        elif lower == "p" and self._in_p:
-            text = " ".join("".join(self._buffer).split())
-            self._in_p = False
-            self._buffer = []
-            if len(text) >= 15:
-                if self._container_depth > 0:
-                    self.container_paragraphs.append(text)
-                self.body_paragraphs.append(text)
+        elif lower in self._BLOCK_TAGS and self._block_stack:
+            for idx in range(len(self._block_stack) - 1, -1, -1):
+                if self._block_stack[idx][0] == lower:
+                    _tag, buf = self._block_stack.pop(idx)
+                    text = " ".join("".join(buf).split())
+                    if len(text) >= 12:
+                        if self._container_depth > 0:
+                            self.container_paragraphs.append(text)
+                        self.body_paragraphs.append(text)
+                    break
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0 and self._in_p:
-            self._buffer.append(data)
+        if self._skip_depth == 0 and self._block_stack:
+            self._block_stack[-1][1].append(data)
 
 
 def extract_source_page_paragraphs(
@@ -782,7 +783,13 @@ class NewsService:
             }
 
         async def run_with_client(active_client: httpx.AsyncClient) -> dict[str, Any]:
-            response = await active_client.get(validated_url, follow_redirects=True)
+            try:
+                response = await active_client.get(validated_url, follow_redirects=True)
+            except (httpx.ConnectTimeout, httpx.ConnectError):
+                if not validated_url.startswith("http://"):
+                    raise
+                https_url = "https://" + validated_url[len("http://") :]
+                response = await active_client.get(https_url, follow_redirects=True)
             response.raise_for_status()
             paragraphs = extract_source_page_paragraphs(response.text)
             if not paragraphs:
@@ -803,8 +810,23 @@ class NewsService:
                 ):
                     translated_title = title.strip()
             translated_paragraphs: list[str] = []
+            translated_ok = 0
             for paragraph in paragraphs:
-                translated_paragraphs.append(await translator(paragraph))
+                try:
+                    translated_paragraphs.append(await translator(paragraph))
+                    translated_ok += 1
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    TimeoutError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    IndexError,
+                ):
+                    translated_paragraphs.append(paragraph)
+            if translated_ok == 0:
+                raise ValueError("မူရင်းစာမျက်နှာကို ဘာသာပြန်၍မရသေးပါ။")
             original_content = "\n\n".join(paragraphs)
             translated_content = "\n\n".join(translated_paragraphs)
             model_name = local_llama.active_model
@@ -833,8 +855,14 @@ class NewsService:
 
         if client is not None:
             return await run_with_client(client)
-        timeout = httpx.Timeout(45.0, connect=10.0)
-        headers = {"User-Agent": "TaiwanDailyReading/1.0 (personal news reader)"}
+        timeout = httpx.Timeout(60.0, connect=12.0)
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+        }
         async with httpx.AsyncClient(timeout=timeout, headers=headers) as owned_client:
             return await run_with_client(owned_client)
 

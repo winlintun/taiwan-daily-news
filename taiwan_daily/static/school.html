@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="my">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="國立臺中科技大學 資訊工程系 (大學一年級) ကျောင်းကြေငြာချက်များ — 課程, 學費, 宿舍, 宿舍加點, 獎學金, 活動">
+  <title>ကျောင်းသတင်း — 國立臺中科技大學 (資訊工程系)</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/school.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div>
+        <p class="context-line">國立臺中科技大學 · 資訊工程系 · 大學一年級 · 班級：資工-2</p>
+        <h1>ကျောင်းသတင်းနှင့် ကြေငြာချက်များ</h1>
+        <p class="muted">課程 (ဘာသာရပ်) · 學費 (ကျောင်းလခ) · 宿舍 / 宿舍加點 (အဆောင်) · 獎學金 (ပညာသင်ဆု) · 活動 (လှုပ်ရှားမှု)</p>
+      </div>
+      <div class="topbar-actions">
+        <a class="secondary-button nav-link" href="/">ယနေ့သတင်းများ</a>
+        <a class="secondary-button nav-link" href="/translated">ဘာသာပြန်ပြီးသတင်းများ</a>
+        <button id="refresh-school-button" class="secondary-button" type="button">သတင်းအသစ် ရယူမည်</button>
+      </div>
+    </header>
+
+    <section class="school-links-bar" aria-label="ကျောင်းတရားဝင်လင့်ခ်များ">
+      <a class="school-quick-link" href="https://www.nutc.edu.tw/" target="_blank" rel="noopener noreferrer">國立臺中科技大學 ↗</a>
+      <a class="school-quick-link" href="https://csie.nutc.edu.tw/" target="_blank" rel="noopener noreferrer">資訊工程系 (CSIE) ↗</a>
+      <a class="school-quick-link" href="https://oia.nutc.edu.tw/index.php" target="_blank" rel="noopener noreferrer">國際事務處 (OIA) ↗</a>
+      <a class="school-quick-link" href="https://wit.nutc.edu.tw/" target="_blank" rel="noopener noreferrer">Work In Taiwan (WIT) ↗</a>
+      <a class="school-quick-link" href="https://aca.nutc.edu.tw/index.php" target="_blank" rel="noopener noreferrer">教務處 (選課/註冊) ↗</a>
+      <a class="school-quick-link" href="https://aisap.nutc.edu.tw/public/day/course_list.aspx" target="_blank" rel="noopener noreferrer">課程查詢 (資工-2 · 上/下學期) ↗</a>
+      <a class="school-quick-link" href="https://www.facebook.com/TaichungTech/?locale=zh_TW" target="_blank" rel="noopener noreferrer">NUTC Facebook ↗</a>
+    </section>
+
+    <main class="archive-main">
+      <section class="news-workspace" aria-labelledby="school-title">
+        <div class="section-heading">
+          <div>
+            <p class="context-line">NUTC · CSIE · OIA · WIT · ACA ANNOUNCEMENTS</p>
+            <h2 id="school-title">နောက်ဆုံး ကျောင်းကြေငြာချက် ၂၀ ပုဒ်</h2>
+          </div>
+          <div class="reading-progress" aria-live="polite">
+            <strong id="school-count" class="metric">0</strong>
+            <span>ပုဒ်</span>
+          </div>
+        </div>
+
+        <div id="topic-filters" class="news-toolbar school-topic-toolbar" role="group" aria-label="ကျောင်းသတင်း အမျိုးအစားစစ်ထုတ်ရန်">
+          <button class="filter-button active" data-topic="all" type="button" aria-pressed="true">အားလုံး</button>
+          <button class="filter-button" data-topic="course" type="button" aria-pressed="false">ဘာသာရပ် (課程)</button>
+          <button class="filter-button" data-topic="tuition" type="button" aria-pressed="false">ကျောင်းလခ (學費)</button>
+          <button class="filter-button" data-topic="dorm" type="button" aria-pressed="false">အဆောင် (宿舍)</button>
+          <button class="filter-button" data-topic="dorm_points" type="button" aria-pressed="false">အဆောင်အမှတ် (宿舍加點)</button>
+          <button class="filter-button" data-topic="scholarship" type="button" aria-pressed="false">ပညာသင်ဆု (獎學金)</button>
+          <button class="filter-button" data-topic="activity" type="button" aria-pressed="false">လှုပ်ရှားမှု (活動)</button>
+        </div>
+
+        <div class="archive-toolbar">
+          <input
+            id="school-search-input"
+            class="search-input"
+            type="search"
+            placeholder="ကျောင်းကြေငြာချက် ရှာဖွေရန် (ဥပမာ — 選課, 學費, 宿舍, 獎學金)..."
+            aria-label="ကျောင်းကြေငြာချက် ရှာဖွေရန်"
+          >
+        </div>
+
+        <p id="school-status" class="status-message" role="status">國立臺中科技大學 ကြေငြာချက်များကို ရယူနေပါသည်…</p>
+        <ol id="school-list" class="news-list"></ol>
+      </section>
+    </main>
+
+    <footer>
+      <p>國立臺中科技大學 (NUTC) &amp; 資訊工程系 (CSIE) တရားဝင် Website မှ ကြေငြာချက်များကို စုစည်းဖော်ပြထားပါသည်။ Facebook ကြေငြာချက်များအတွက် အပေါ်ရှိ Facebook Page လင့်ခ်မှ တိုက်ရိုက်ကြည့်နိုင်ပါသည်။</p>
+      <p><a href="/">ပင်မစာမျက်နှာသို့ ပြန်သွားရန်</a></p>
+    </footer>
+  </div>
+</body>
+</html>

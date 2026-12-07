@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from taiwan_daily.news import NewsService
+from taiwan_daily.school import SchoolNewsService
 from taiwan_daily.weather import WeatherService
 
 logger = logging.getLogger(__name__)
@@ -25,10 +26,15 @@ class TranslatePageRequest(BaseModel):
     title: str = ""
 
 
-def create_app(news_service: Any | None = None, weather_service: Any | None = None) -> FastAPI:
+def create_app(
+    news_service: Any | None = None,
+    weather_service: Any | None = None,
+    school_service: Any | None = None,
+) -> FastAPI:
     app = FastAPI(title="Taiwan Daily Reading", version="1.0.0")
     app.state.news_service = news_service or NewsService()
     app.state.weather_service = weather_service or WeatherService()
+    app.state.school_service = school_service or SchoolNewsService()
 
     @app.get("/", include_in_schema=False)
     async def dashboard() -> FileResponse:
@@ -37,6 +43,10 @@ def create_app(news_service: Any | None = None, weather_service: Any | None = No
     @app.get("/translated", include_in_schema=False)
     async def translated_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "translated.html")
+
+    @app.get("/school", include_in_schema=False)
+    async def school_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "school.html")
 
     @app.get("/api/news", response_model=None)
     async def news(force_refresh: bool = False) -> dict[str, Any] | JSONResponse:
@@ -83,6 +93,22 @@ def create_app(news_service: Any | None = None, weather_service: Any | None = No
             return JSONResponse(
                 status_code=503,
                 content={"detail": "မူရင်းသတင်းစာမျက်နှာကို ဘာသာပြန်၍မရသေးပါ။ နောက်မှ ပြန်စမ်းပါ။"},
+            )
+
+    @app.get("/api/school/news", response_model=None)
+    async def school_news(force_refresh: bool = False) -> dict[str, Any] | JSONResponse:
+        try:
+            return await app.state.school_service.get_school_news(force_refresh=force_refresh)
+        except Exception:
+            logger.exception("Unexpected school news endpoint failure")
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "announcements": [],
+                    "total": 0,
+                    "fetched_at": datetime.now(UTC).isoformat(),
+                    "errors": ["ကျောင်းသတင်း ဝန်ဆောင်မှု ခဏမရနိုင်ပါ။ နောက်မှ ပြန်စမ်းပါ။"],
+                },
             )
 
     @app.get("/api/weather", response_model=None)
