@@ -33,11 +33,6 @@ memory_store/long_term/*.lock
 workspaces/*
 !workspaces/.gitkeep
 
-# Taiwan Daily local translated-news database (created on first live fetch)
-instance/*.sqlite3
-instance/*.sqlite3-wal
-instance/*.sqlite3-shm
-
 # Python & Tooling Caches
 __pycache__/
 *.py[cod]

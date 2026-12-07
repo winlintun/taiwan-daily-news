@@ -18,6 +18,9 @@ from typing import Any
 from guardrail_gate import GuardrailViolation
 from guardrail_gate import check as check_pgs_guardrail
 from harness.agent_assets import (
+    discover_all_skills,
+    format_autoloaded_skills_markdown,
+    match_skills_for_intent,
     render_claude_assets,
     render_cross_platform_manifests,
     render_opencode_assets,
@@ -118,12 +121,47 @@ def get_installed_agents(which_fn: Any = None) -> list[AgentProfile]:
     return [prof for prof in AGENT_PROFILES.values() if which(prof.command[0]) is not None]
 
 
+def _resolve_user_intent(wf_root: Path, user_intent: str | None) -> str:
+    """Resolve user intent from CLI flag or PERSONAL_PROFILE.yaml active project/goal."""
+    explicit = (user_intent or "").strip()
+    if explicit:
+        return explicit
+    profile_path = wf_root / "PERSONAL_PROFILE.yaml"
+    if not profile_path.is_file():
+        return ""
+    try:
+        from guardrail_gate import load_personal_profile
+
+        data = load_personal_profile(profile_path)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    parts: list[str] = []
+    cs = data.get("habits", {}).get("context_switching", {})
+    if isinstance(cs, dict):
+        ap = str(cs.get("active_project", "")).strip()
+        if ap and ap.upper() != "TODO":
+            parts.append(ap)
+    disc = data.get("pre_build_discovery", {})
+    if isinstance(disc, dict):
+        for key in ("goal", "problem_statement"):
+            val = str(disc.get(key, "")).strip()
+            if val and val.upper() != "TODO":
+                parts.append(val)
+    return " | ".join(parts)
+
+
 def _build_combined_context(
     profile: AgentProfile,
     workforce_root: Path,
     workspace_root: Path,
     present_files: list[str],
     protected: tuple[str, ...],
+    *,
+    all_skills: list[dict[str, str]] | None = None,
+    autoloaded_skills: list[dict[str, str]] | None = None,
+    resolved_intent: str = "",
 ) -> str:
     sections = [
         f"# Active Runtime Context for {profile.display_name}",
@@ -147,6 +185,12 @@ def _build_combined_context(
                     f"{local_body}"
                 )
 
+    if all_skills:
+        skills_md = format_autoloaded_skills_markdown(
+            all_skills, autoloaded_skills or [], resolved_intent
+        )
+        sections.append(f"\n---\n{skills_md}")
+
     try:
         snapshot = format_memory_snapshot_markdown(
             workforce_root, workspace_root if workspace_root != workforce_root else None
@@ -162,6 +206,7 @@ def prepare_context_injection(
     project_root: Path,
     *,
     workspace_root: Path | None = None,
+    user_intent: str | None = None,
 ) -> dict[str, Any]:
     wf_root = project_root.resolve()
     ws_root = workspace_root.resolve() if workspace_root is not None else wf_root
@@ -174,18 +219,35 @@ def prepare_context_injection(
     state_dir = wf_root / "workspaces" / make_workspace_slug(ws_root)
     state_dir.mkdir(parents=True, exist_ok=True)
 
-    combined = _build_combined_context(profile, wf_root, ws_root, present_files, protected)
+    resolved_intent = _resolve_user_intent(wf_root, user_intent)
+    all_skills = discover_all_skills(wf_root, ws_root if is_external else None)
+    autoloaded = match_skills_for_intent(all_skills, resolved_intent)
+    downloaded_cnt = sum(1 for s in all_skills if s.get("source") == "downloaded")
+
+    combined = _build_combined_context(
+        profile,
+        wf_root,
+        ws_root,
+        present_files,
+        protected,
+        all_skills=all_skills,
+        autoloaded_skills=autoloaded,
+        resolved_intent=resolved_intent,
+    )
     assets_info: dict[str, Any] = {}
 
     if profile.name == "claude":
-        assets_info = render_claude_assets(wf_root, state_dir, protected)
+        assets_info = render_claude_assets(
+            wf_root, state_dir, protected, workspace_root=ws_root if is_external else None
+        )
         target_path = Path(assets_info["config_dir"]) / "CLAUDE.md"
-        if is_external:
-            target_path.write_text(combined, encoding="utf-8")
+        target_path.write_text(combined, encoding="utf-8")
     elif profile.name == "opencode":
         ctx_md = state_dir / ".opencode_context.md"
         ctx_md.write_text(combined, encoding="utf-8")
-        assets_info = render_opencode_assets(wf_root, state_dir, ctx_md)
+        assets_info = render_opencode_assets(
+            wf_root, state_dir, ctx_md, workspace_root=ws_root if is_external else None
+        )
         target_path = Path(assets_info["opencode_config"])
     elif profile.name == "qwen":
         target_path = state_dir / ".qwen_context.md"
@@ -198,6 +260,10 @@ def prepare_context_injection(
         target_path.write_text(combined, encoding="utf-8")
 
     assets_info["plugin_manifests"] = render_cross_platform_manifests(wf_root, state_dir)
+    assets_info["skills_discovered"] = len(all_skills)
+    assets_info["downloaded_skills_count"] = downloaded_cnt
+    assets_info["autoloaded_skills"] = [s["name"] for s in autoloaded]
+    assets_info["resolved_intent"] = resolved_intent
 
     return {
         "agent": profile.name,
@@ -257,6 +323,7 @@ def prepare_filtered_env(
         pass
 
     filtered["WORKFORCE_METADATA_FILE"] = str(metadata_file)
+    filtered["WORKFORCE_CONTEXT_FILE"] = str(ctx_info["injected_context_path"])
     return filtered
 
 
@@ -273,6 +340,20 @@ def build_cli_argv(
             argv.extend(["--mcp-config", str(assets["mcp_config_path"])])
     elif profile.name == "qwen":
         argv.extend(["--include-directories", str(wf_root)])
+    elif profile.name == "agy":
+        argv.extend(["--add-dir", str(wf_root)])
+        ctx_path = ctx_info.get("injected_context_path")
+        if ctx_path:
+            bootstrap_prompt = (
+                f"Read `{ctx_path}` first and strictly follow ALL Personal AI Workforce rules "
+                "(Burmese primary + Traditional Chinese CS terms, PGS v1, Mandatory TDD Iron Law, "
+                "and Assistant AI Clarification Rule). "
+                "Act as Assistant AI (Chief of Staff) now: greet the CEO in Burmese, ask "
+                "2-3 concise clarifying questions to understand what the CEO means or needs, "
+                "and automatically check/report whether matching project skills are installed "
+                "or not installed before drafting a directive."
+            )
+            argv.extend(["-i", bootstrap_prompt])
     return argv
 
 
@@ -281,6 +362,7 @@ def build_launch_plan(
     project_root: Path,
     *,
     workspace_root: Path | None = None,
+    user_intent: str | None = None,
 ) -> dict[str, Any]:
     wf_root = project_root.resolve()
     ws_root = workspace_root.resolve() if workspace_root is not None else wf_root
@@ -293,7 +375,9 @@ def build_launch_plan(
     except GuardrailViolation as exc:
         pgs_status = "blocked" if pgs_profile.is_file() else "missing"
         pgs_error = str(exc)
-    ctx_info = prepare_context_injection(profile, wf_root, workspace_root=ws_root)
+    ctx_info = prepare_context_injection(
+        profile, wf_root, workspace_root=ws_root, user_intent=user_intent
+    )
     env = prepare_filtered_env(profile, wf_root, ctx_info)
     argv = build_cli_argv(profile, wf_root, ctx_info)
     git_status = check_git_preflight(ws_root)
@@ -421,22 +505,35 @@ def check_agents_health(
 
 
 def run_doctor(
-    project_root: Path, *, workspace_root: Path | None = None
+    project_root: Path,
+    *,
+    workspace_root: Path | None = None,
+    user_intent: str | None = None,
 ) -> int:
     wf_root = project_root.resolve()
     ws_root = workspace_root.resolve() if workspace_root is not None else wf_root
-    expected_skills = len(list((wf_root / "skills").glob("*/SKILL.md")))
+    all_skills = discover_all_skills(wf_root, ws_root if ws_root != wf_root else None)
+    expected_skills = len(all_skills)
+    downloaded_skills = sum(1 for s in all_skills if s.get("source") == "downloaded")
+    resolved_intent = _resolve_user_intent(wf_root, user_intent)
+    autoloaded = [s["name"] for s in match_skills_for_intent(all_skills, resolved_intent)]
     print("=== Personal AI Workforce Doctor (Pattern B+) ===")
     print(f"Workforce Root  : {wf_root}")
     print(f"Target Workspace: {ws_root}")
-    print(f"Expected Skills : {expected_skills}")
+    print(
+        f"Expected Skills : {expected_skills} "
+        f"(built-in={expected_skills - downloaded_skills}, downloaded={downloaded_skills})"
+    )
+    print(f"Autoload Skills : {', '.join(autoloaded) if autoloaded else '(none matched yet)'}")
     try:
         check_pgs_guardrail(wf_root / "PERSONAL_PROFILE.yaml")
         print("PGS v1 Status   : PASS")
     except GuardrailViolation:
         print("PGS v1 Status   : NEEDS SETUP (Run `python3 main.py` to fill interactively)")
     for name, prof in AGENT_PROFILES.items():
-        plan = build_launch_plan(prof, wf_root, workspace_root=ws_root)
+        plan = build_launch_plan(
+            prof, wf_root, workspace_root=ws_root, user_intent=user_intent
+        )
         assets = plan["ctx_info"].get("assets", {})
         status = "OK" if plan["cli_installed"] else "NOT INSTALLED"
         s_cnt = assets.get("skills_count", "n/a")
@@ -464,6 +561,7 @@ def launch_agent(
     create_branch: str | None = None,
     dry_run: bool = False,
     print_launch: bool = False,
+    user_intent: str | None = None,
 ) -> int:
     wf_root = project_root.resolve()
     ws_root = workspace_root.resolve() if workspace_root is not None else wf_root
@@ -471,7 +569,9 @@ def launch_agent(
         print(f"[X] Workspace directory မတွေ့ပါ: {ws_root}")
         return 1
 
-    plan = build_launch_plan(profile, wf_root, workspace_root=ws_root)
+    plan = build_launch_plan(
+        profile, wf_root, workspace_root=ws_root, user_intent=user_intent
+    )
     git_status = plan["git_status"]
     pgs_ok = plan["pgs_status"] == "pass"
 
@@ -501,6 +601,8 @@ def launch_agent(
     print(f"    Target Workspace: {ws_root}")
     print(f"    State Dir       : {ctx_info['state_dir']} (Zero Data Pollution)")
     print(f"    Injected File   : {ctx_info['injected_context_path']}")
+    auto_skills = ctx_info.get("assets", {}).get("autoloaded_skills") or []
+    print(f"    Autoload Skills : {', '.join(auto_skills) if auto_skills else '(none matched)'}")
     print(f"    Command Argv    : {' '.join(plan['argv'])}")
     print(f"    Active API Env  : {len(configured)}/{len(profile.env_keys)} configured")
     if not pgs_ok:

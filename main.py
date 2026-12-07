@@ -150,6 +150,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional new git branch to create in target workspace before launch",
     )
+    parser.add_argument(
+        "--intent",
+        default=None,
+        help="Optional user goal/intent to autoload matching built-in & downloaded skills",
+    )
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--doctor", action="store_true", help="Diagnose CLI asset wiring")
@@ -190,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_bootstrap(root, args.bootstrap)
 
     if args.doctor:
-        return run_doctor(root, workspace_root=ws_root)
+        return run_doctor(root, workspace_root=ws_root, user_intent=args.intent)
     if not (args.demo or args.dry_run or args.print_launch):
         default_proj = ws_root.name if ws_root is not None else root.name
         ensure_pgs_ready(
@@ -213,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
                 create_branch=args.create_branch,
                 dry_run=args.dry_run,
                 print_launch=args.print_launch,
+                user_intent=args.intent,
             )
         print(f"[!] '{chosen.command[0]}' CLI ကို မတွေ့ပါ။")
         if installed:
@@ -225,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
                 create_branch=args.create_branch,
                 dry_run=args.dry_run,
                 print_launch=args.print_launch,
+                user_intent=args.intent,
             )
         print("[*] Installed AI Agent CLI မရှိပါ — Default built-in workflow ကို run ပါမည်။")
         return run_demo_simulation(root, workspace_root=ws_root)
@@ -248,6 +255,7 @@ def main(argv: list[str] | None = None) -> int:
                 create_branch=args.create_branch,
                 dry_run=args.dry_run,
                 print_launch=args.print_launch,
+                user_intent=args.intent,
             )
 
     if len(installed) == 1:
@@ -260,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
             create_branch=args.create_branch,
             dry_run=args.dry_run,
             print_launch=args.print_launch,
+            user_intent=args.intent,
         )
 
     mapping = {"1": "opencode", "2": "claude", "3": "qwen", "4": "agy"}
@@ -282,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
                 create_branch=args.create_branch,
                 dry_run=args.dry_run,
                 print_launch=args.print_launch,
+                user_intent=args.intent,
             )
         if choice == "5":
             return run_demo_simulation(

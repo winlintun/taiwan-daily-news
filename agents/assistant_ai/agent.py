@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from agents.base_agent import BaseAgent
+from harness.agent_assets import detect_skill_status_for_intent
 from harness.context_payload import StructuredContextPayload
 from harness.observability.tracer import ObservabilityTracer
 from harness.persistence.audit_logger import AuditLogger
@@ -154,12 +156,27 @@ class AssistantAI(BaseAgent):
                 answers[question] = reply
         return answers
 
+    def check_skills_for_intent(
+        self,
+        raw_ceo_intent: str,
+        *,
+        project_root: Path | None = None,
+        workspace_root: Path | None = None,
+    ) -> dict[str, Any]:
+        """Auto-detect installed vs missing skills for the CEO's intent and report status."""
+        wf_root = (project_root or Path(__file__).resolve().parents[2]).resolve()
+        return detect_skill_status_for_intent(
+            wf_root, raw_ceo_intent, workspace_root=workspace_root
+        )
+
     def draft_directive(
         self,
         raw_ceo_intent: str,
         default_constraints: list[str] | None = None,
         *,
         clarifications: dict[str, str] | None = None,
+        project_root: Path | None = None,
+        workspace_root: Path | None = None,
     ) -> StructuredContextPayload:
         constraints = (
             list(default_constraints)
@@ -177,10 +194,14 @@ class AssistantAI(BaseAgent):
             directive_text = (
                 f"{directive_text}\nCEO Clarifications:\n" + "\n".join(clarification_lines)
             )
+        skills_status = self.check_skills_for_intent(
+            raw_ceo_intent, project_root=project_root, workspace_root=workspace_root
+        )
         payload = StructuredContextPayload(
             original_ceo_intent=raw_ceo_intent,
             approved_directive=directive_text,
             constraints=constraints,
+            context_notes={"skills_status": skills_status},
         )
         if self.llm_client is not None:
             prompt = f"Refine CEO intent: {raw_ceo_intent}"
@@ -205,9 +226,11 @@ class AssistantAI(BaseAgent):
         *,
         default_intent: str = "",
         default_constraints: list[str] | None = None,
+        project_root: Path | None = None,
+        workspace_root: Path | None = None,
         input_fn: Callable[[str], str] = input,
     ) -> StructuredContextPayload:
-        """Full interactive CEO intake: ask intent -> clarify meaning -> draft -> request approval."""
+        """Full interactive CEO intake: ask intent -> detect skills -> clarify -> draft -> approve."""
         intent = raw_ceo_intent.strip()
         if not intent:
             hint = f" [Enter = '{default_intent}']" if default_intent else ""
@@ -219,11 +242,18 @@ class AssistantAI(BaseAgent):
             if not intent:
                 intent = default_intent or "General workspace assistance"
 
+        skills_status = self.check_skills_for_intent(
+            intent, project_root=project_root, workspace_root=workspace_root
+        )
+        print(f"\n{skills_status['summary_message']}")
+
         clarifications = self.clarify_with_ceo(intent, input_fn=input_fn)
         payload = self.draft_directive(
             intent,
             default_constraints=default_constraints,
             clarifications=clarifications,
+            project_root=project_root,
+            workspace_root=workspace_root,
         )
         print("\n[Assistant AI] ရှင်းလင်းအတည်ပြုပြီး Directive မူကြမ်း:")
         print(f"  Original Intent : {payload.original_ceo_intent}")

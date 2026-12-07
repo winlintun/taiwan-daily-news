@@ -6,4 +6,3 @@ uvicorn>=0.30.0
 pydantic-settings>=2.2.0
 google-genai>=1.0.0
 pytest>=8.0.0
-defusedxml>=0.7.1

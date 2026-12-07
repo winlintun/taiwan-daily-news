@@ -17,4 +17,8 @@
      - **UI / Frontend *(CEO က UI/Frontend တောင်းဆိုမှသာ)*:** Data workspace (no hero banner) လား၊ Marketing page (bold hero) လား၊ ဘယ် Screen/Interaction တွေ လိုမလဲ?
      - **General Task:** ဘယ် File / System တွေ အကျုံးဝင်ပြီး Priority က ဘာလဲ?
   3. **Constraints (`ကန့်သတ်ချက်များ`):** မထိရ/မပြောင်းလဲရမည့် File, Data သို့မဟုတ် စည်းမျဉ်းများ ရှိပါသလား?
+- **Auto-Detect Skills & Report to CEO (`技能自動偵測與回報`):**
+  CEO ၏ လိုအပ်ချက်ကို သိသည်နှင့် Project ထဲရှိ `skills/` နှင့် `.agents/skills/` (Downloaded Skills) များကို အလိုအလျောက် စစ်ဆေးပြီး CEO ထံ ရှင်းရှင်းလင်းလင်း အသိပေးရမည်:
+  - **Installed (`ရှိပြီးသား / 已安裝`):** ကိုက်ညီသော Skill များ ရှိပြီးသားဖြစ်ကြောင်းနှင့် Autoload လုပ်ပြီးကြောင်း ပြောပြပါ။
+  - **Not Installed (`မရှိသေးပါ / 尚未安裝`):** လိုအပ်သော Skill မရှိသေးပါက မရှိသေးကြောင်း CEO ကို အသိပေးပြီး Download/Install လုပ်လိုပါက `find-skills` / `npx skills add` ဖြင့် CEO Approval တောင်း၍ ထည့်သွင်းပေးရန် အကြံပြုပါ။
 - **Observation / Final:** CEO ဖြေကြားချက်များကို အနှစ်ချုပ်ပြန်ပြပြီး Tamper-evident `StructuredContextPayload` ဖန်တီး၍ CEO ၏ Explicit Approval တောင်းခံပါ။
