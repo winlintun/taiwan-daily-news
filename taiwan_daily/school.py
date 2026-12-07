@@ -34,6 +34,7 @@ from taiwan_daily.news import (
     FallbackTranslator,
     GeminiTranslator,
     MyMemoryTranslator,
+    NewsService,
     translate_with_storage,
 )
 from taiwan_daily.storage import ArticleStorage, SQLiteStorage
@@ -48,6 +49,8 @@ SCHOOL_PROFILE: dict[str, str] = {
     "semesters": "上學期 / 下學期",
     "website_url": "https://www.nutc.edu.tw/",
     "csie_url": "https://csie.nutc.edu.tw/",
+    "student_url": "https://student.nutc.edu.tw/",
+    "ga_url": "https://ga.nutc.edu.tw/",
     "oia_url": "https://oia.nutc.edu.tw/index.php",
     "wit_url": "https://wit.nutc.edu.tw/",
     "aca_url": "https://aca.nutc.edu.tw/index.php",
@@ -77,25 +80,25 @@ SCHOOL_TOPICS: tuple[SchoolTopicSpec, ...] = (
         key="tuition",
         label="ကျောင်းလခ",
         zh="學費",
-        keywords=("學費", "學雜費", "繳費", "減免", "就學貸款", "註冊", "退費"),
+        keywords=("學費", "學雜費", "繳費", "繳費單", "減免", "就學貸款", "註冊", "退費", "分期", "學分費"),
     ),
     SchoolTopicSpec(
         key="dorm",
         label="အဆောင်",
         zh="宿舍",
-        keywords=("宿舍", "住宿", "床位", "搬宿", "宿網", "寢室"),
+        keywords=("宿舍", "住宿", "床位", "搬宿", "退宿", "續住", "宿網", "寢室", "外宿", "賃居", "抽籤"),
     ),
     SchoolTopicSpec(
         key="dorm_points",
         label="အဆောင်အမှတ်",
         zh="宿舍加點",
-        keywords=("加點", "記點", "扣點", "宿舍點數", "生活點數", "服務學習"),
+        keywords=("加點", "記點", "扣點", "宿舍點數", "生活點數", "點數", "服務學習", "宿規"),
     ),
     SchoolTopicSpec(
         key="scholarship",
         label="ပညာသင်ဆု",
         zh="獎學金",
-        keywords=("獎學金", "助學金", "補助", "清寒", "急難救助", "工讀"),
+        keywords=("獎學金", "獎助", "助學金", "助學", "補助", "清寒", "弱勢", "勵學", "急難救助", "工讀"),
     ),
     SchoolTopicSpec(
         key="activity",
@@ -333,23 +336,61 @@ def parse_school_rss(xml_text: str) -> list[SchoolAnnouncement]:
 
 
 def select_school_announcements(
-    items: list[SchoolAnnouncement], *, limit: int = 20
+    items: list[SchoolAnnouncement], *, limit: int = 40
 ) -> list[SchoolAnnouncement]:
-    """Prioritize announcements matching target student topics and deduplicate."""
+    """Balance announcements across target student topics so key topics are not crowded out."""
 
+    deduped: list[SchoolAnnouncement] = []
     seen: set[str] = set()
-    matched: list[SchoolAnnouncement] = []
-    general: list[SchoolAnnouncement] = []
     for item in items:
         key = _canonical_url(item.url)
         if key in seen:
             continue
         seen.add(key)
-        if any(topic != "general" for topic in item.topics):
-            matched.append(item)
-        else:
+        deduped.append(item)
+
+    topic_order = ("tuition", "dorm", "dorm_points", "scholarship", "course", "activity")
+    buckets: dict[str, list[SchoolAnnouncement]] = {topic: [] for topic in topic_order}
+    general: list[SchoolAnnouncement] = []
+    for item in deduped:
+        placed = False
+        for topic in topic_order:
+            if topic in item.topics:
+                buckets[topic].append(item)
+                placed = True
+        if not placed:
             general.append(item)
-    return [*matched, *general][:limit]
+
+    selected: list[SchoolAnnouncement] = []
+    picked_urls: set[str] = set()
+    # Round-robin across target topics first so tuition/dorm/dorm_points/scholarship stay visible
+    while len(selected) < limit:
+        progressed = False
+        for topic in topic_order:
+            bucket = buckets[topic]
+            while bucket:
+                candidate = bucket.pop(0)
+                key = _canonical_url(candidate.url)
+                if key in picked_urls:
+                    continue
+                picked_urls.add(key)
+                selected.append(candidate)
+                progressed = True
+                break
+            if len(selected) >= limit:
+                break
+        if not progressed:
+            break
+
+    for item in general:
+        if len(selected) >= limit:
+            break
+        key = _canonical_url(item.url)
+        if key not in picked_urls:
+            picked_urls.add(key)
+            selected.append(item)
+
+    return selected[:limit]
 
 
 class SchoolNewsService:
@@ -357,7 +398,7 @@ class SchoolNewsService:
 
     def __init__(
         self,
-        cache_seconds: int = 1800,
+        cache_seconds: float = 600,
         storage: ArticleStorage | None = None,
     ) -> None:
         load_dotenv_file(Path(__file__).resolve().parents[1] / ".env")
@@ -375,6 +416,56 @@ class SchoolNewsService:
         self._cached: dict[str, Any] | None = None
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
+        self._auto_translate_task: asyncio.Task[int] | None = None
+        self._cache_cleanup_task: asyncio.Task[None] | None = None
+        self._auto_translate_progress: dict[str, Any] = {
+            "in_progress": False,
+            "completed": 0,
+            "total": 0,
+            "model": None,
+        }
+
+    def clear_cache(self) -> None:
+        """Clear the in-memory school news cache."""
+        self._cached = None
+        self._expires_at = 0.0
+
+    def _schedule_cache_cleanup(self) -> None:
+        """Automatically clean the in-memory cache once cache_seconds elapses."""
+        if self._cache_cleanup_task is not None and not self._cache_cleanup_task.done():
+            self._cache_cleanup_task.cancel()
+        ttl = float(self.cache_seconds)
+        if ttl <= 0:
+            self.clear_cache()
+            return
+        expected_expiry = self._expires_at
+
+        async def _cleanup() -> None:
+            try:
+                await asyncio.sleep(ttl)
+                if self._expires_at <= expected_expiry and time.monotonic() >= self._expires_at:
+                    self.clear_cache()
+            except asyncio.CancelledError:
+                return
+
+        try:
+            self._cache_cleanup_task = asyncio.create_task(_cleanup())
+        except RuntimeError:
+            self._cache_cleanup_task = None
+
+    def get_translate_status(self) -> dict[str, Any]:
+        """Return live status of background school page auto-translation."""
+        in_progress = bool(
+            self._auto_translate_progress.get("in_progress")
+            and self._auto_translate_task is not None
+            and not self._auto_translate_task.done()
+        )
+        return {
+            "in_progress": in_progress,
+            "completed": int(self._auto_translate_progress.get("completed", 0)),
+            "total": int(self._auto_translate_progress.get("total", 0)),
+            "model": self._auto_translate_progress.get("model"),
+        }
 
     async def get_school_news(self, force_refresh: bool = False) -> dict[str, Any]:
         if not force_refresh and self._cached and time.monotonic() < self._expires_at:
@@ -385,12 +476,110 @@ class SchoolNewsService:
             result = await self._fetch()
             self._cached = result
             self._expires_at = time.monotonic() + self.cache_seconds
+            self._schedule_cache_cleanup()
             return result
+
+    async def auto_translate_posts(
+        self,
+        announcements: list[SchoolAnnouncement],
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> int:
+        """Auto-translate unsaved school announcement pages and save them to SQLite."""
+
+        if not announcements:
+            return 0
+        try:
+            saved_pages = self.storage.has_translated_pages(
+                [_canonical_url(item.url) for item in announcements], "my"
+            )
+        except (sqlite3.Error, OSError):
+            saved_pages = set()
+        pending = [
+            item for item in announcements if _canonical_url(item.url) not in saved_pages
+        ]
+        if not pending:
+            return 0
+
+        page_translator = NewsService(storage=self.storage)
+        page_translator.llama_endpoint = self.llama_endpoint
+        page_translator.llama_model = self.llama_model
+        page_translator.auto_translate_model = self.auto_translate_model
+        page_translator.gemini_api_key = self.gemini_api_key
+        page_translator.gemini_model = self.gemini_model
+
+        async def run_with_client(active_client: httpx.AsyncClient) -> int:
+            translated_count = 0
+            self._auto_translate_progress = {
+                "in_progress": True,
+                "completed": 0,
+                "total": len(pending),
+                "model": self.auto_translate_model,
+            }
+            try:
+                for index, item in enumerate(pending, start=1):
+                    try:
+                        result = await page_translator.translate_source_page(
+                            item.url,
+                            title=item.original_title,
+                            client=active_client,
+                        )
+                        if not result.get("cached"):
+                            translated_count += 1
+                        if self._cached:
+                            canonical = _canonical_url(item.url)
+                            for cached_item in self._cached.get("announcements", []):
+                                if _canonical_url(str(cached_item.get("url", ""))) == canonical:
+                                    cached_item["has_saved_page"] = True
+                    except (
+                        httpx.HTTPError,
+                        OSError,
+                        TimeoutError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        IndexError,
+                    ) as exc:
+                        logger.warning(
+                            "School auto-translate skipped %s: %s", item.id, type(exc).__name__
+                        )
+                    finally:
+                        self._auto_translate_progress["completed"] = index
+            finally:
+                self._auto_translate_progress["in_progress"] = False
+            return translated_count
+
+        if client is not None:
+            return await run_with_client(client)
+        timeout = httpx.Timeout(45.0, connect=10.0)
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+        }
+        async with httpx.AsyncClient(timeout=timeout, headers=headers) as owned_client:
+            return await run_with_client(owned_client)
+
+    def _schedule_auto_translate(
+        self,
+        announcements: list[SchoolAnnouncement],
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        if self._auto_translate_task is not None and not self._auto_translate_task.done():
+            return
+        self._auto_translate_task = asyncio.create_task(
+            self.auto_translate_posts(list(announcements), client=client)
+        )
 
     async def _fetch_sources(
         self, client: httpx.AsyncClient
     ) -> tuple[list[SchoolAnnouncement], list[str], str]:
         sources = (
+            (SCHOOL_PROFILE["student_url"], "學生事務處 (學務處)"),
+            (SCHOOL_PROFILE["ga_url"], "總務處 (學費/出納)"),
             (SCHOOL_PROFILE["website_url"], "國立臺中科技大學"),
             (SCHOOL_PROFILE["csie_url"], "資訊工程系 (CSIE)"),
             (SCHOOL_PROFILE["oia_url"], "國際事務處 (OIA)"),
@@ -399,31 +588,38 @@ class SchoolNewsService:
         )
         collected: list[SchoolAnnouncement] = []
         errors: list[str] = []
-        for url, label in sources:
+
+        async def fetch_one(url: str, label: str) -> tuple[list[SchoolAnnouncement], str | None]:
+            found: list[SchoolAnnouncement] = []
             try:
                 response = await client.get(url, follow_redirects=True)
                 response.raise_for_status()
-                direct_items = parse_school_html(
-                    response.text, base_url=url, source_label=label
+                found.extend(
+                    parse_school_html(response.text, base_url=url, source_label=label)
                 )
-                collected.extend(direct_items)
-                if len(direct_items) < 5:
-                    for feed_url in discover_rpage_category_urls(
-                        response.text, base_url=url, max_categories=3
-                    ):
-                        try:
-                            feed_resp = await client.get(feed_url, follow_redirects=True)
-                            feed_resp.raise_for_status()
-                            collected.extend(
-                                parse_school_html(
-                                    feed_resp.text, base_url=feed_url, source_label=label
-                                )
+                for feed_url in discover_rpage_category_urls(
+                    response.text, base_url=url, max_categories=6
+                ):
+                    try:
+                        feed_resp = await client.get(feed_url, follow_redirects=True)
+                        feed_resp.raise_for_status()
+                        found.extend(
+                            parse_school_html(
+                                feed_resp.text, base_url=feed_url, source_label=label
                             )
-                        except (httpx.HTTPError, OSError, TimeoutError, ValueError):
-                            continue
+                        )
+                    except (httpx.HTTPError, OSError, TimeoutError, ValueError):
+                        continue
+                return found, None
             except (httpx.HTTPError, OSError, TimeoutError, ValueError) as exc:
                 logger.warning("School source %s failed: %s", label, type(exc).__name__)
-                errors.append(f"{label} ဝဘ်ဆိုဒ် ချိတ်ဆက်မှု မရသေးပါ။")
+                return found, f"{label} ဝဘ်ဆိုဒ် ချိတ်ဆက်မှု မရသေးပါ။"
+
+        results = await asyncio.gather(*(fetch_one(url, label) for url, label in sources))
+        for found, err in results:
+            collected.extend(found)
+            if err:
+                errors.append(err)
 
         if collected:
             return collected, errors, "NUTC Official"
@@ -451,7 +647,7 @@ class SchoolNewsService:
     async def _fetch(self, *, client: httpx.AsyncClient | None = None) -> dict[str, Any]:
         async def run_with_client(active_client: httpx.AsyncClient) -> dict[str, Any]:
             raw_items, errors, provider = await self._fetch_sources(active_client)
-            selected = select_school_announcements(raw_items, limit=20)
+            selected = select_school_announcements(raw_items, limit=40)
 
             local_llama = LocalLlamaTranslator(
                 active_client,
@@ -492,6 +688,16 @@ class SchoolNewsService:
             except (sqlite3.Error, OSError) as exc:
                 logger.warning("School translation storage error: %s", type(exc).__name__)
 
+            if hy_mt3_running:
+                self._schedule_auto_translate(selected, client=client)
+
+            try:
+                saved_pages = self.storage.has_translated_pages(
+                    [_canonical_url(item.url) for item in selected], "my"
+                )
+            except (sqlite3.Error, OSError):
+                saved_pages = set()
+
             for item, article in zip(selected, as_articles, strict=True):
                 item.title = article.title
                 item.translated = article.translated
@@ -503,11 +709,21 @@ class SchoolNewsService:
                     {"key": spec.key, "label": spec.label, "zh": spec.zh}
                     for spec in SCHOOL_TOPICS
                 ],
-                "announcements": [item.to_dict() for item in selected],
+                "announcements": [
+                    {
+                        **item.to_dict(),
+                        "has_saved_page": _canonical_url(item.url) in saved_pages,
+                    }
+                    for item in selected
+                ],
                 "total": len(selected),
                 "provider": provider,
                 "fetched_at": datetime.now(UTC).isoformat(),
                 "errors": errors,
+                "auto_translate": {
+                    "active": hy_mt3_running,
+                    "model": local_llama.active_model if hy_mt3_running else None,
+                },
             }
 
         if client is not None:

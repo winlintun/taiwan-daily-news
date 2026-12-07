@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -248,6 +249,10 @@ class SQLiteStorage:
         parts = urlsplit(url.strip())
         return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, "", ""))
 
+    @staticmethod
+    def _has_burmese_text(text: str) -> bool:
+        return bool(re.search(r"[\u1000-\u109f]", text))
+
     def list_translated_posts(
         self, limit: int = 20, language: str = "my"
     ) -> list[dict[str, Any]]:
@@ -255,18 +260,6 @@ class SQLiteStorage:
             return []
         self._ensure_schema()
         with sqlite3.connect(self.path, timeout=5.0) as connection:
-            news_rows = connection.execute(
-                """
-                SELECT url, article_id, original_title, translated_title,
-                       original_summary, translated_summary, source, category,
-                       published_at, provider, fetched_at
-                FROM translated_news
-                WHERE language = ?
-                ORDER BY published_at DESC, fetched_at DESC
-                LIMIT ?
-                """,
-                (language, limit),
-            ).fetchall()
             page_rows = connection.execute(
                 """
                 SELECT url, original_title, translated_title, original_content,
@@ -276,77 +269,78 @@ class SQLiteStorage:
                 ORDER BY translated_at DESC
                 LIMIT ?
                 """,
-                (language, max(limit * 2, 50)),
+                (language, max(limit * 4, 100)),
+            ).fetchall()
+            news_rows = connection.execute(
+                """
+                SELECT url, article_id, original_title, translated_title,
+                       original_summary, translated_summary, source, category,
+                       published_at, provider, fetched_at
+                FROM translated_news
+                WHERE language = ?
+                """,
+                (language,),
             ).fetchall()
 
-        pages_by_canonical: dict[str, dict[str, str]] = {}
-        for row in page_rows:
+        news_by_canonical: dict[str, dict[str, str]] = {}
+        for row in news_rows:
             canonical = self._canonical_url(str(row[0]))
-            pages_by_canonical[canonical] = {
+            news_by_canonical[canonical] = {
                 "url": str(row[0]),
-                "original_title": str(row[1] or ""),
-                "translated_title": str(row[2] or ""),
-                "original_content": str(row[3] or ""),
-                "translated_content": str(row[4] or ""),
-                "translator_model": str(row[5] or ""),
-                "translated_at": str(row[6] or ""),
+                "article_id": str(row[1]),
+                "original_title": str(row[2] or ""),
+                "title": str(row[3] or ""),
+                "original_summary": str(row[4] or ""),
+                "summary": str(row[5] or ""),
+                "source": str(row[6] or ""),
+                "category": str(row[7] or ""),
+                "published_at": str(row[8] or ""),
+                "provider": str(row[9] or ""),
+                "fetched_at": str(row[10] or ""),
             }
 
         posts: list[dict[str, Any]] = []
         seen_canonical: set[str] = set()
-        for row in news_rows:
-            url = str(row[0])
-            canonical = self._canonical_url(url)
-            seen_canonical.add(canonical)
-            page = pages_by_canonical.get(canonical)
-            translated_content = page["translated_content"] if page else ""
-            paragraphs = [p for p in translated_content.split("\n\n") if p.strip()]
-            posts.append(
-                {
-                    "url": url,
-                    "article_id": str(row[1]),
-                    "original_title": str(row[2]),
-                    "title": str(row[3]),
-                    "original_summary": str(row[4] or ""),
-                    "summary": str(row[5] or ""),
-                    "source": str(row[6] or ""),
-                    "category": str(row[7] or ""),
-                    "published_at": str(row[8] or ""),
-                    "provider": str(row[9] or ""),
-                    "fetched_at": str(row[10] or ""),
-                    "has_full_page": bool(paragraphs),
-                    "translated_content": translated_content,
-                    "original_content": page["original_content"] if page else "",
-                    "paragraphs": paragraphs,
-                    "translator_model": page["translator_model"] if page else "",
-                    "translated_at": page["translated_at"] if page else "",
-                }
-            )
-
-        for canonical, page in pages_by_canonical.items():
+        for row in page_rows:
+            page_url = str(row[0])
+            canonical = self._canonical_url(page_url)
             if canonical in seen_canonical:
                 continue
-            translated_content = page["translated_content"]
+            translated_content = str(row[4] or "")
             paragraphs = [p for p in translated_content.split("\n\n") if p.strip()]
+            if not paragraphs or not self._has_burmese_text(translated_content):
+                continue
+            seen_canonical.add(canonical)
+            news = news_by_canonical.get(canonical)
+            original_title = (news["original_title"] if news else "") or str(row[1] or "")
+            translated_title = (
+                (news["title"] if news else "")
+                or str(row[2] or "")
+                or original_title
+            )
             posts.append(
                 {
-                    "url": page["url"],
-                    "article_id": canonical,
-                    "original_title": page["original_title"],
-                    "title": page["translated_title"] or page["original_title"],
-                    "original_summary": "",
-                    "summary": paragraphs[0][:240] if paragraphs else "",
-                    "source": "",
-                    "category": "",
-                    "published_at": page["translated_at"],
-                    "provider": page["translator_model"] or "Local",
-                    "fetched_at": page["translated_at"],
-                    "has_full_page": bool(paragraphs),
+                    "url": news["url"] if news else page_url,
+                    "article_id": news["article_id"] if news else canonical,
+                    "original_title": original_title,
+                    "title": translated_title,
+                    "original_summary": news["original_summary"] if news else "",
+                    "summary": (
+                        news["summary"]
+                        if news and news["summary"]
+                        else paragraphs[0][:240]
+                    ),
+                    "source": news["source"] if news else "",
+                    "category": news["category"] if news else "",
+                    "published_at": (news["published_at"] if news else "") or str(row[6] or ""),
+                    "provider": (news["provider"] if news else "") or str(row[5] or "") or "Local",
+                    "fetched_at": (news["fetched_at"] if news else "") or str(row[6] or ""),
+                    "has_full_page": True,
                     "translated_content": translated_content,
-                    "original_content": page["original_content"],
+                    "original_content": str(row[3] or ""),
                     "paragraphs": paragraphs,
-                    "translator_model": page["translator_model"],
-                    "translated_at": page["translated_at"],
+                    "translator_model": str(row[5] or ""),
+                    "translated_at": str(row[6] or ""),
                 }
             )
 

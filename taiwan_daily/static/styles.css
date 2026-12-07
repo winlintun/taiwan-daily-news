@@ -95,6 +95,55 @@ button:disabled { cursor: wait; opacity: .65; }
 .page-reader-status { margin: 0; color: var(--muted); font-size: .92rem; }
 .page-reader-paragraph { margin-bottom: 10px; color: var(--ink); line-height: 1.75; }
 .page-reader-paragraph:last-child { margin-bottom: 0; }
+
+.translate-button { display: inline-flex; align-items: center; gap: 8px; }
+.translate-button.is-translating { border-color: var(--accent); background: #f6dfd8; }
+.translate-spinner {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  border: 2px solid rgba(166, 61, 47, 0.25);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: translate-spin 0.8s linear infinite;
+}
+.translation-loader { display: grid; gap: 10px; }
+.translation-loader-header { display: flex; align-items: center; gap: 10px; }
+.skeleton-lines { display: grid; gap: 8px; }
+.skeleton-line {
+  height: 12px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, #e6e3dc 25%, #f3f1eb 50%, #e6e3dc 75%);
+  background-size: 200% 100%;
+  animation: shimmer-slide 1.4s ease-in-out infinite;
+}
+.skeleton-line.short { width: 62%; }
+.skeleton-line.medium { width: 84%; }
+.skeleton-card { padding: 21px 0; border-top: 1px solid var(--line); }
+.auto-translate-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid #e6c6be;
+  border-left: 3px solid var(--accent);
+  border-radius: 7px;
+  background: #fdf6f3;
+}
+.auto-translate-banner-body { flex: 1 1 auto; min-width: 0; display: grid; gap: 7px; }
+.auto-translate-text { margin: 0; color: var(--accent-dark); font-size: .9rem; font-weight: 650; }
+.auto-translate-shimmer {
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #f3d5cc 20%, var(--accent) 50%, #f3d5cc 80%);
+  background-size: 200% 100%;
+  animation: shimmer-slide 1.3s ease-in-out infinite;
+}
+
+@keyframes translate-spin { to { transform: rotate(360deg); } }
+@keyframes shimmer-slide { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 .news-card.is-read { background: linear-gradient(90deg, var(--soft-green), transparent 65%); }
 .news-card.is-read .news-title { color: #52605a; }
 .news-card.is-read .read-button { border-color: #a6c8b3; color: var(--green); }

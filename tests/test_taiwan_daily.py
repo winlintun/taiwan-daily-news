@@ -261,15 +261,16 @@ class TaiwanDailyParsingTests(unittest.TestCase):
             service.world_news_api_key = "world-test-secret"
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                 articles = await service._fetch_world_news(client)
-                self.assertEqual(len(articles), 7)
+                self.assertEqual(len(articles), 6)
 
         asyncio.run(exercise())
-        self.assertEqual(len(requests), 7)
+        self.assertEqual(len(requests), 6)
         for request in requests:
             self.assertEqual(request.headers.get("x-api-key"), "world-test-secret")
             self.assertNotIn("api-key", request.url.params)
             self.assertEqual(request.url.params["source-country"], "tw")
             self.assertEqual(request.url.params["language"], "zh")
+            self.assertNotIn("學生", request.url.params.get("text", ""))
 
     def test_world_news_partial_429_falls_back_per_category_to_google_rss(self) -> None:
         import asyncio
@@ -287,6 +288,15 @@ class TaiwanDailyParsingTests(unittest.TestCase):
                 if "政府" in text_param or "音樂" in text_param:
                     return httpx.Response(200, json=WORLD_NEWS_FIXTURE)
                 return httpx.Response(429, json={"message": "rate limit"})
+            if request.url.host and request.url.host.endswith("nutc.edu.tw"):
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><body><main>"
+                        '<a href="/p/406-1000-11111.php">國立臺中科技大學學生宿舍與獎學金申請公告</a>'
+                        "</main></body></html>"
+                    ),
+                )
             rss_queries.append(request.url.params.get("q", ""))
             return httpx.Response(200, text=RSS_FIXTURE)
 
@@ -297,13 +307,18 @@ class TaiwanDailyParsingTests(unittest.TestCase):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                 articles, errors, provider = await service._fetch_articles(client)
                 self.assertEqual(provider, "WorldNewsAPI + Google News RSS")
-                self.assertEqual(len(rss_queries), 5)
+                self.assertEqual(len(rss_queries), 4)
                 categories = {article.category for article in articles}
                 self.assertEqual(categories, set(CATEGORY_QUERIES))
+                student_articles = [a for a in articles if a.category == "student"]
+                self.assertTrue(student_articles)
+                self.assertTrue(
+                    all("nutc.edu.tw" in a.url for a in student_articles)
+                )
                 self.assertEqual(errors, [])
 
         asyncio.run(exercise())
-        self.assertGreaterEqual(world_calls, 7)
+        self.assertGreaterEqual(world_calls, 6)
 
     def test_world_news_402_quota_stops_early_and_uses_google_rss(self) -> None:
         import asyncio
@@ -325,7 +340,7 @@ class TaiwanDailyParsingTests(unittest.TestCase):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                 articles, errors, provider = await service._fetch_articles(client)
                 self.assertEqual(provider, "Google News RSS")
-                self.assertEqual(len(articles), 14)
+                self.assertEqual(len(articles), 12)
                 self.assertEqual(len(errors), 1)
 
         asyncio.run(exercise())
@@ -347,7 +362,7 @@ class TaiwanDailyParsingTests(unittest.TestCase):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                 articles, errors, provider = await service._fetch_articles(client)
                 self.assertEqual(provider, "Google News RSS")
-                self.assertEqual(len(articles), 14)
+                self.assertEqual(len(articles), 12)
                 self.assertEqual(len(errors), 1)
 
         asyncio.run(exercise())
@@ -646,7 +661,20 @@ class TaiwanDailyApiTests(unittest.TestCase):
 
     def test_static_frontend_supports_source_page_translation_reader(self) -> None:
         script = self.client.get("/static/app.js")
+        styles = self.client.get("/static/styles.css")
         self.assertIn("/api/news/translate-page", script.text)
+        self.assertIn("translation-loader", script.text)
+        self.assertIn("auto-translate-banner", script.text)
+        self.assertIn("@keyframes translate-spin", styles.text)
+        self.assertIn("@keyframes shimmer-slide", styles.text)
+
+    def test_translate_status_endpoint_returns_auto_translate_progress(self) -> None:
+        response = self.client.get("/api/news/translate-status")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertIn("in_progress", payload)
+        self.assertIn("completed", payload)
+        self.assertIn("total", payload)
 
 
 class LocalLlamaAndSourcePageTests(unittest.TestCase):
@@ -897,6 +925,8 @@ class LocalLlamaAndSourcePageTests(unittest.TestCase):
                 return httpx.Response(200, text=rss_xml)
             if "news.example.com.tw" in request.url.host:
                 return httpx.Response(200, text=page_html, headers={"content-type": "text/html"})
+            if request.url.host and request.url.host.endswith("nutc.edu.tw"):
+                return httpx.Response(200, text="<html><body></body></html>")
             fallback_called = True
             return httpx.Response(500)
 
@@ -991,6 +1021,49 @@ class LocalLlamaAndSourcePageTests(unittest.TestCase):
                     payload["articles"][0]["title"],
                     "ထိုင်ဝမ် ဆိုက်ဘာလုံခြုံရေး အဆင့်မြှင့်တင်",
                 )
+
+        asyncio.run(exercise())
+
+    def test_news_service_default_cache_is_ten_minutes_and_auto_cleans(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+
+        from taiwan_daily.news import NewsService
+        from taiwan_daily.storage import SQLiteStorage
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "cache.sqlite3")
+                default_service = NewsService(storage=storage)
+                self.assertEqual(default_service.cache_seconds, 600)
+
+                short_service = NewsService(cache_seconds=0.05, storage=storage)
+                fake_result = {
+                    "articles": [],
+                    "fetched_at": "2026-12-07T00:00:00+00:00",
+                    "errors": [],
+                    "total": 0,
+                    "stale": False,
+                }
+                short_service._fetch = AsyncMock(return_value=fake_result)  # type: ignore[method-assign]
+
+                first = await short_service.get_news()
+                self.assertEqual(first, fake_result)
+                self.assertIsNotNone(short_service._cached)
+                # Second call within TTL hits cache
+                second = await short_service.get_news()
+                self.assertEqual(second, fake_result)
+                self.assertEqual(short_service._fetch.await_count, 1)
+
+                # Wait past TTL; background auto-clean should clear _cached automatically
+                await asyncio.sleep(0.12)
+                self.assertIsNone(short_service._cached)
+
+                # Next call fetches fresh data
+                await short_service.get_news()
+                self.assertEqual(short_service._fetch.await_count, 2)
 
         asyncio.run(exercise())
 

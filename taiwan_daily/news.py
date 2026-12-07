@@ -69,8 +69,13 @@ CATEGORY_QUERIES: dict[str, CategorySpec] = {
         "台灣 資安 駭客 when:3d", "ဆိုက်ဘာလုံခြုံရေး", "(台灣 OR 臺灣) (資安 OR 駭客)"
     ),
     "student": CategorySpec(
-        "台灣 學生 校園 when:3d", "ကျောင်းသား", "(台灣 OR 臺灣) (學生 OR 校園)"
+        "台灣 國立臺中科技大學 學生", "ကျောင်းသား", ""
     ),
+}
+
+# External Taiwan news queries (student category is sourced exclusively from NUTC)
+EXTERNAL_CATEGORY_QUERIES: dict[str, CategorySpec] = {
+    key: spec for key, spec in CATEGORY_QUERIES.items() if key != "student"
 }
 
 
@@ -519,7 +524,7 @@ class NewsService:
 
     def __init__(
         self,
-        cache_seconds: int = 1800,
+        cache_seconds: float = 600,
         storage: ArticleStorage | None = None,
     ) -> None:
         load_dotenv_file(Path(__file__).resolve().parents[1] / ".env")
@@ -540,6 +545,55 @@ class NewsService:
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
         self._auto_translate_task: asyncio.Task[int] | None = None
+        self._cache_cleanup_task: asyncio.Task[None] | None = None
+        self._auto_translate_progress: dict[str, Any] = {
+            "in_progress": False,
+            "completed": 0,
+            "total": 0,
+            "model": None,
+        }
+
+    def clear_cache(self) -> None:
+        """Clear the in-memory fetched news cache."""
+        self._cached = None
+        self._expires_at = 0.0
+
+    def _schedule_cache_cleanup(self) -> None:
+        """Automatically clean the in-memory cache once cache_seconds elapses."""
+        if self._cache_cleanup_task is not None and not self._cache_cleanup_task.done():
+            self._cache_cleanup_task.cancel()
+        ttl = float(self.cache_seconds)
+        if ttl <= 0:
+            self.clear_cache()
+            return
+        expected_expiry = self._expires_at
+
+        async def _cleanup() -> None:
+            try:
+                await asyncio.sleep(ttl)
+                if self._expires_at <= expected_expiry and time.monotonic() >= self._expires_at:
+                    self.clear_cache()
+            except asyncio.CancelledError:
+                return
+
+        try:
+            self._cache_cleanup_task = asyncio.create_task(_cleanup())
+        except RuntimeError:
+            self._cache_cleanup_task = None
+
+    def get_translate_status(self) -> dict[str, Any]:
+        """Return live status of background auto-translation."""
+        in_progress = bool(
+            self._auto_translate_progress.get("in_progress")
+            and self._auto_translate_task is not None
+            and not self._auto_translate_task.done()
+        )
+        return {
+            "in_progress": in_progress,
+            "completed": int(self._auto_translate_progress.get("completed", 0)),
+            "total": int(self._auto_translate_progress.get("total", 0)),
+            "model": self._auto_translate_progress.get("model"),
+        }
 
     def _build_translator(
         self,
@@ -588,6 +642,7 @@ class NewsService:
                 }
             self._cached = result
             self._expires_at = time.monotonic() + self.cache_seconds
+            self._schedule_cache_cleanup()
             return result
 
     async def _fetch_world_news_with_failures(
@@ -614,7 +669,7 @@ class NewsService:
 
         articles: list[Article] = []
         failed_categories: list[str] = []
-        category_items = list(CATEGORY_QUERIES.items())
+        category_items = list(EXTERNAL_CATEGORY_QUERIES.items())
         for index, (category, spec) in enumerate(category_items):
             try:
                 articles.extend(await request_category(category, spec))
@@ -684,9 +739,13 @@ class NewsService:
         categories: list[str] | None = None,
     ) -> tuple[list[Article], list[str]]:
         target_specs = (
-            [(cat, CATEGORY_QUERIES[cat]) for cat in categories if cat in CATEGORY_QUERIES]
+            [
+                (cat, EXTERNAL_CATEGORY_QUERIES[cat])
+                for cat in categories
+                if cat in EXTERNAL_CATEGORY_QUERIES
+            ]
             if categories is not None
-            else list(CATEGORY_QUERIES.items())
+            else list(EXTERNAL_CATEGORY_QUERIES.items())
         )
         if not target_specs:
             return [], []
@@ -713,21 +772,73 @@ class NewsService:
                 articles.extend(result)
         return articles, errors
 
+    async def _fetch_nutc_student_articles(self, client: httpx.AsyncClient) -> list[Article]:
+        """Fetch student-category items exclusively from 國立臺中科技大學 (NUTC)."""
+
+        from taiwan_daily.school import (
+            SCHOOL_PROFILE,
+            SchoolNewsService,
+            select_school_announcements,
+        )
+
+        school_service = SchoolNewsService(storage=self.storage)
+        try:
+            raw_items, _school_errors, provider = await school_service._fetch_sources(client)
+        except (
+            httpx.HTTPError,
+            OSError,
+            TimeoutError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+        ) as exc:
+            logger.warning("NUTC student feed fetch failed: %s", type(exc).__name__)
+            return []
+        if provider != "NUTC Official":
+            return []
+        selected = select_school_announcements(raw_items, limit=3)
+        now = datetime.now(UTC)
+        articles: list[Article] = []
+        for item in selected:
+            published_at = now
+            if item.date:
+                try:
+                    published_at = datetime.strptime(item.date, "%Y-%m-%d").replace(tzinfo=UTC)
+                except ValueError:
+                    published_at = now
+            articles.append(
+                Article(
+                    id=item.id,
+                    title=item.title,
+                    original_title=item.original_title,
+                    summary="",
+                    url=item.url,
+                    source=item.source,
+                    source_url=SCHOOL_PROFILE["website_url"],
+                    category="student",
+                    category_label=CATEGORY_QUERIES["student"].label,
+                    published_at=published_at,
+                )
+            )
+        return articles
+
     async def _fetch_articles(
         self, client: httpx.AsyncClient
     ) -> tuple[list[Article], list[str], str]:
         errors: list[str] = []
+        student_articles = await self._fetch_nutc_student_articles(client)
         if self.world_news_api_key:
             try:
                 articles, failed_categories = await self._fetch_world_news_with_failures(client)
                 if articles and not failed_categories:
-                    return articles, errors, "WorldNewsAPI"
+                    return [*articles, *student_articles], errors, "WorldNewsAPI"
                 if articles and failed_categories:
                     rss_articles, rss_errors = await self._fetch_google_news(
                         client, categories=failed_categories
                     )
                     return (
-                        [*articles, *rss_articles],
+                        [*articles, *rss_articles, *student_articles],
                         [*errors, *rss_errors],
                         "WorldNewsAPI + Google News RSS",
                     )
@@ -736,7 +847,7 @@ class NewsService:
                 logger.warning("WorldNewsAPI failed, using RSS: %s", type(exc).__name__)
                 errors.append("WorldNewsAPI ချိတ်ဆက်မှု မရသဖြင့် Google News RSS ကို သုံးထားပါသည်။")
         articles, rss_errors = await self._fetch_google_news(client)
-        return articles, [*errors, *rss_errors], "Google News RSS"
+        return [*articles, *student_articles], [*errors, *rss_errors], "Google News RSS"
 
     def get_translated_posts(self, limit: int = 20) -> dict[str, Any]:
         """Return latest saved translated posts from SQLite without mutating stored rows."""
@@ -888,32 +999,43 @@ class NewsService:
 
         async def run_with_client(active_client: httpx.AsyncClient) -> int:
             translated_count = 0
-            for article in pending:
-                try:
-                    result = await self.translate_source_page(
-                        article.url,
-                        title=article.original_title,
-                        client=active_client,
-                    )
-                    if not result.get("cached"):
-                        translated_count += 1
-                    if self._cached:
-                        canonical = _normal_url(article.url)
-                        for cached_article in self._cached.get("articles", []):
-                            if _normal_url(str(cached_article.get("url", ""))) == canonical:
-                                cached_article["has_saved_page"] = True
-                except (
-                    httpx.HTTPError,
-                    OSError,
-                    TimeoutError,
-                    ValueError,
-                    TypeError,
-                    KeyError,
-                    IndexError,
-                ) as exc:
-                    logger.warning(
-                        "Auto-translate skipped post %s: %s", article.id, type(exc).__name__
-                    )
+            self._auto_translate_progress = {
+                "in_progress": True,
+                "completed": 0,
+                "total": len(pending),
+                "model": self.auto_translate_model,
+            }
+            try:
+                for index, article in enumerate(pending, start=1):
+                    try:
+                        result = await self.translate_source_page(
+                            article.url,
+                            title=article.original_title,
+                            client=active_client,
+                        )
+                        if not result.get("cached"):
+                            translated_count += 1
+                        if self._cached:
+                            canonical = _normal_url(article.url)
+                            for cached_article in self._cached.get("articles", []):
+                                if _normal_url(str(cached_article.get("url", ""))) == canonical:
+                                    cached_article["has_saved_page"] = True
+                    except (
+                        httpx.HTTPError,
+                        OSError,
+                        TimeoutError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        IndexError,
+                    ) as exc:
+                        logger.warning(
+                            "Auto-translate skipped post %s: %s", article.id, type(exc).__name__
+                        )
+                    finally:
+                        self._auto_translate_progress["completed"] = index
+            finally:
+                self._auto_translate_progress["in_progress"] = False
             return translated_count
 
         if client is not None:

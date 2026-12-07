@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from taiwan_daily.llama_manager import LlamaServerManager
 from taiwan_daily.news import NewsService
 from taiwan_daily.school import SchoolNewsService
 from taiwan_daily.weather import WeatherService
@@ -30,23 +31,32 @@ def create_app(
     news_service: Any | None = None,
     weather_service: Any | None = None,
     school_service: Any | None = None,
+    llama_manager: Any | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Taiwan Daily Reading", version="1.0.0")
     app.state.news_service = news_service or NewsService()
     app.state.weather_service = weather_service or WeatherService()
     app.state.school_service = school_service or SchoolNewsService()
+    app.state.llama_manager = llama_manager or LlamaServerManager()
 
     @app.get("/", include_in_schema=False)
     async def dashboard() -> FileResponse:
+        app.state.llama_manager.ensure_running_soon()
         return FileResponse(STATIC_DIR / "index.html")
 
     @app.get("/translated", include_in_schema=False)
     async def translated_page() -> FileResponse:
+        app.state.llama_manager.ensure_running_soon()
         return FileResponse(STATIC_DIR / "translated.html")
 
     @app.get("/school", include_in_schema=False)
     async def school_page() -> FileResponse:
+        app.state.llama_manager.ensure_running_soon()
         return FileResponse(STATIC_DIR / "school.html")
+
+    @app.get("/api/llama/status", response_model=None)
+    async def llama_status() -> dict[str, Any]:
+        return app.state.llama_manager.get_status()
 
     @app.get("/api/news", response_model=None)
     async def news(force_refresh: bool = False) -> dict[str, Any] | JSONResponse:
@@ -80,6 +90,13 @@ def create_app(
                 },
             )
 
+    @app.get("/api/news/translate-status", response_model=None)
+    async def translate_status() -> dict[str, Any]:
+        getter = getattr(app.state.news_service, "get_translate_status", None)
+        if callable(getter):
+            return getter()
+        return {"in_progress": False, "completed": 0, "total": 0, "model": None}
+
     @app.post("/api/news/translate-page", response_model=None)
     async def translate_page(body: TranslatePageRequest) -> dict[str, Any] | JSONResponse:
         try:
@@ -94,6 +111,13 @@ def create_app(
                 status_code=503,
                 content={"detail": "မူရင်းသတင်းစာမျက်နှာကို ဘာသာပြန်၍မရသေးပါ။ နောက်မှ ပြန်စမ်းပါ။"},
             )
+
+    @app.get("/api/school/translate-status", response_model=None)
+    async def school_translate_status() -> dict[str, Any]:
+        getter = getattr(app.state.school_service, "get_translate_status", None)
+        if callable(getter):
+            return getter()
+        return {"in_progress": False, "completed": 0, "total": 0, "model": None}
 
     @app.get("/api/school/news", response_model=None)
     async def school_news(force_refresh: bool = False) -> dict[str, Any] | JSONResponse:

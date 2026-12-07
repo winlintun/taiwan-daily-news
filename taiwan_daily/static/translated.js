@@ -220,10 +220,41 @@
     });
   }
 
+  function renderLoadingSkeletons(count = 3) {
+    listEl.replaceChildren();
+    for (let index = 0; index < count; index += 1) {
+      const card = document.createElement("li");
+      card.className = "skeleton-card";
+      const loader = document.createElement("div");
+      loader.className = "translation-loader";
+      const header = document.createElement("div");
+      header.className = "translation-loader-header";
+      const spinner = document.createElement("span");
+      spinner.className = "translate-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      const text = document.createElement("p");
+      text.className = "page-reader-status";
+      text.textContent = "ဘာသာပြန်အပြည့်အစုံ ပြီးစီးထားသော သတင်းများကို ဖတ်ယူနေပါသည်…";
+      header.append(spinner, text);
+      const lines = document.createElement("div");
+      lines.className = "skeleton-lines";
+      lines.setAttribute("aria-hidden", "true");
+      ["skeleton-line", "skeleton-line medium", "skeleton-line short"].forEach((cls) => {
+        const bar = document.createElement("div");
+        bar.className = cls;
+        lines.appendChild(bar);
+      });
+      loader.append(header, lines);
+      card.appendChild(loader);
+      listEl.appendChild(card);
+    }
+  }
+
   async function loadTranslatedPosts() {
     statusEl.className = "status-message";
     statusEl.textContent = "သိမ်းဆည်းထားသော သတင်းများကို ဖတ်ယူနေပါသည်…";
     if (reloadBtn) reloadBtn.disabled = true;
+    renderLoadingSkeletons(3);
     try {
       const response = await fetch("/api/news/translated?limit=20", {
         headers: { Accept: "application/json" },
@@ -234,8 +265,8 @@
       const data = await response.json();
       state.posts = Array.isArray(data.posts) ? data.posts : [];
       statusEl.textContent = state.posts.length
-        ? `Database မှ နောက်ဆုံး ဘာသာပြန်ပြီးသတင်း ${state.posts.length} ပုဒ်ကို ဖော်ပြထားပါသည်။`
-        : "Database ထဲတွင် ဘာသာပြန်ပြီးသတင်း မရှိသေးပါ။";
+        ? `Database မှ ဘာသာပြန်အပြည့်အစုံ ပြီးစီးထားသော သတင်း ${state.posts.length} ပုဒ်ကို ဖော်ပြထားပါသည်။`
+        : "Database ထဲတွင် ဘာသာပြန်အပြည့်အစုံ ပြီးစီးထားသော သတင်း မရှိသေးပါ။";
       renderPosts();
     } catch {
       statusEl.className = "status-message error";

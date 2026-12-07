@@ -359,6 +359,146 @@ class SchoolApiTests(unittest.TestCase):
             ],
         )
 
+    def test_school_service_crawls_student_and_ga_and_rpage_feeds_even_when_home_has_many_links(
+        self,
+    ) -> None:
+        visited_urls: list[str] = []
+        many_links_home = (
+            "<html><body><main>"
+            + "".join(
+                f'<a href="/p/406-1000-{idx}.php">115學年度一般校園宣導活動通知第{idx}號公告</a>'
+                for idx in range(8)
+            )
+            + '<script>var u="/app/index.php?Action=mobileloadmod&Type=mobile_rcg_mstr&Nbr=77";</script>'
+            + "</main></body></html>"
+        )
+        rpage_feed_html = (
+            "<html><body><main>"
+            '<a href="/p/406-1000-9001.php">115學年度學雜費繳費單列印與學費減免通知</a>'
+            "</main></body></html>"
+        )
+        student_html = (
+            "<html><body><main>"
+            '<a href="/p/406-1010-5001.php">學生宿舍續住申請與宿舍加點辦法公告</a>'
+            '<a href="/p/406-1010-5002.php">115學年度優秀學生獎學金申請通知</a>'
+            "</main></body></html>"
+        )
+        ga_html = (
+            "<html><body><main>"
+            '<a href="/p/406-1020-6001.php">出納組學費退費與學雜費繳費日程說明</a>'
+            "</main></body></html>"
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            visited_urls.append(str(request.url))
+            if request.url.host == "127.0.0.1":
+                raise httpx.ConnectError("offline")
+            if request.url.host == "www.nutc.edu.tw":
+                if "/p/403-1000-77.php" in request.url.path:
+                    return httpx.Response(200, text=rpage_feed_html)
+                return httpx.Response(200, text=many_links_home)
+            if request.url.host == "student.nutc.edu.tw":
+                return httpx.Response(200, text=student_html)
+            if request.url.host == "ga.nutc.edu.tw":
+                return httpx.Response(200, text=ga_html)
+            if "api.mymemory.translated.net" in request.url.host:
+                return httpx.Response(
+                    200,
+                    json={"responseStatus": 200, "responseData": {"translatedText": "မြန်မာ ကြေငြာချက်"}},
+                )
+            return httpx.Response(200, text="<html><body></body></html>")
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "school_crawl.sqlite3")
+                service = SchoolNewsService(storage=storage)
+                service.gemini_api_key = ""
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    payload = await service._fetch(client=client)
+                self.assertTrue(any("student.nutc.edu.tw" in u for u in visited_urls))
+                self.assertTrue(any("ga.nutc.edu.tw" in u for u in visited_urls))
+                self.assertTrue(any("/p/403-1000-77.php" in u for u in visited_urls))
+                all_topics = {
+                    topic
+                    for item in payload["announcements"]
+                    for topic in item["topics"]
+                }
+                self.assertIn("tuition", all_topics)
+                self.assertIn("dorm", all_topics)
+                self.assertIn("dorm_points", all_topics)
+                self.assertIn("scholarship", all_topics)
+
+        asyncio.run(exercise())
+
+    def test_school_service_auto_translates_full_pages_and_ten_min_cache_cleans(self) -> None:
+        from unittest.mock import AsyncMock
+
+        student_html = (
+            "<html><body><main>"
+            '<a href="/p/406-1010-5001.php">學生宿舍加點與獎學金申請辦法公告</a>'
+            "</main></body></html>"
+        )
+        detail_html = (
+            "<html><body><main>"
+            "<h2>學生宿舍加點與獎學金申請辦法公告</h2>"
+            "<p>一、凡本校住宿生參與宿舍服務活動即可獲得加點資格。</p>"
+            "</main></body></html>"
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "127.0.0.1":
+                if request.url.path.endswith("/v1/models"):
+                    return httpx.Response(200, json={"data": [{"id": "Hy-MT3-1.8B-Q8_0.gguf"}]})
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": "အဆောင်အမှတ်နှင့် ပညာသင်ဆု ကြေငြာချက်"}}]},
+                )
+            if request.url.host == "student.nutc.edu.tw":
+                if "/p/406-1010-5001.php" in request.url.path:
+                    return httpx.Response(200, text=detail_html)
+                return httpx.Response(200, text=student_html)
+            return httpx.Response(200, text="<html><body></body></html>")
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "school_auto.sqlite3")
+                default_service = SchoolNewsService(storage=storage)
+                self.assertEqual(default_service.cache_seconds, 600)
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    payload = await default_service._fetch(client=client)
+                    self.assertTrue(payload["auto_translate"]["active"])
+                    self.assertIsNotNone(default_service._auto_translate_task)
+                    translated_count = await default_service._auto_translate_task
+                    self.assertGreaterEqual(translated_count, 1)
+
+                saved_page = storage.get_translated_page(
+                    "https://student.nutc.edu.tw/p/406-1010-5001.php", "my"
+                )
+                self.assertIsNotNone(saved_page)
+                assert saved_page is not None
+                self.assertIn("အဆောင်အမှတ်", saved_page["translated_content"])
+
+                # Verify 10-min cache auto-clean mechanism
+                short_service = SchoolNewsService(cache_seconds=0.05, storage=storage)
+                short_service._fetch = AsyncMock(return_value=payload)  # type: ignore[method-assign]
+                await short_service.get_school_news()
+                self.assertIsNotNone(short_service._cached)
+                await asyncio.sleep(0.12)
+                self.assertIsNone(short_service._cached)
+
+        asyncio.run(exercise())
+
+    def test_school_translate_status_endpoint_and_animations(self) -> None:
+        client = TestClient(create_app(school_service=FakeSchoolService()))
+        status_resp = client.get("/api/school/translate-status")
+        self.assertEqual(status_resp.status_code, 200)
+        self.assertIn("in_progress", status_resp.json())
+
+        school_js = client.get("/static/school.js")
+        self.assertIn("translation-loader", school_js.text)
+        self.assertIn("/api/school/translate-status", school_js.text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,7 +106,7 @@ class SQLiteStorageTests(unittest.TestCase):
         self.assertEqual(stats["errors"], 2)
         self.assertEqual(translator.await_count, 2)
 
-    def test_list_translated_posts_returns_latest_twenty_with_full_pages(self) -> None:
+    def test_list_translated_posts_returns_only_finished_full_pages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             storage = SQLiteStorage(Path(tmp) / "news.sqlite3")
             articles = []
@@ -118,23 +118,62 @@ class SQLiteStorageTests(unittest.TestCase):
                 article.translated = True
                 articles.append(article)
             storage.save_articles(articles, "Google News RSS")
+            # Save full-page translations for 22 stories; 3 remain title-only (not finished)
+            for idx in range(3, 25):
+                storage.save_translated_page(
+                    url=f"https://example.com.tw/story-{idx:02d}",
+                    language="my",
+                    original_title="台灣人工智慧新聞",
+                    translated_title=f"မြန်မာ ခေါင်းစဉ် {idx:02d}",
+                    original_content="第一段\n\n第二段",
+                    translated_content="ပထမအပိုဒ်\n\nဒုတိယအပိုဒ်",
+                    translator_model="Hy-MT3-1.8B-Q8_0.gguf",
+                )
+
+            posts = storage.list_translated_posts(limit=20, language="my")
+            self.assertEqual(len(posts), 20)
+            self.assertTrue(all(post["has_full_page"] for post in posts))
+            self.assertEqual(posts[0]["title"], "မြန်မာ ခေါင်းစဉ် 24")
+            self.assertEqual(posts[0]["paragraphs"], ["ပထမအပိုဒ်", "ဒုတိယအပိုဒ်"])
+            self.assertEqual(posts[0]["translator_model"], "Hy-MT3-1.8B-Q8_0.gguf")
+            self.assertEqual(posts[-1]["title"], "မြန်မာ ခေါင်းစဉ် 05")
+
+    def test_list_translated_posts_excludes_unfinished_or_non_burmese_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = SQLiteStorage(Path(tmp) / "news.sqlite3")
+            unfinished = make_article("unfinished-1")
+            unfinished.title = "မြန်မာ ခေါင်းစဉ်သာ ရှိသေးသည်"
+            unfinished.translated = True
+            finished = make_article("finished-1")
+            finished.title = "မြန်မာ အပြည့်အစုံ ပြီးစီးပြီး"
+            finished.translated = True
+            storage.save_articles([unfinished, finished], "Google News RSS")
+
+            # Save a non-Burmese page (translation did not finish properly)
             storage.save_translated_page(
-                url="https://example.com.tw/story-24",
+                url="https://example.com.tw/chinese-only",
+                language="my",
+                original_title="只有中文",
+                translated_title="只有中文",
+                original_content="這是一段中文新聞內容。",
+                translated_content="這是一段中文新聞內容。",
+                translator_model="Hy-MT3-1.8B-Q8_0.gguf",
+            )
+            # Save a properly finished Burmese full-page translation
+            storage.save_translated_page(
+                url=finished.url,
                 language="my",
                 original_title="台灣人工智慧新聞",
-                translated_title="မြန်မာ ခေါင်းစဉ် 24",
+                translated_title="မြန်မာ အပြည့်အစုံ ပြီးစီးပြီး",
                 original_content="第一段\n\n第二段",
-                translated_content="ပထမအပိုဒ်\n\nဒုတိယအပိုဒ်",
+                translated_content="ပထမအပိုဒ် မြန်မာဘာသာပြန်\n\nဒုတိယအပိုဒ် မြန်မာဘာသာပြန်",
                 translator_model="Hy-MT3-1.8B-Q8_0.gguf",
             )
 
             posts = storage.list_translated_posts(limit=20, language="my")
-            self.assertEqual(len(posts), 20)
-            self.assertEqual(posts[0]["title"], "မြန်မာ ခေါင်းစဉ် 24")
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(posts[0]["url"], finished.url)
             self.assertTrue(posts[0]["has_full_page"])
-            self.assertEqual(posts[0]["paragraphs"], ["ပထမအပိုဒ်", "ဒုတိယအပိုဒ်"])
-            self.assertEqual(posts[0]["translator_model"], "Hy-MT3-1.8B-Q8_0.gguf")
-            self.assertEqual(posts[-1]["title"], "မြန်မာ ခေါင်းစဉ် 05")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,95 @@
   const countEl = document.getElementById("school-count");
   const searchEl = document.getElementById("school-search-input");
   const refreshBtn = document.getElementById("refresh-school-button");
+  const autoBannerEl = document.getElementById("school-auto-translate-banner");
+  const autoTextEl = document.getElementById("school-auto-translate-text");
   const filterButtons = Array.from(document.querySelectorAll("#topic-filters .filter-button"));
+  let autoTranslatePollTimer = null;
+
+  function createSpinner() {
+    const spinner = document.createElement("span");
+    spinner.className = "translate-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    return spinner;
+  }
+
+  function createTranslationLoader(message) {
+    const loader = document.createElement("div");
+    loader.className = "translation-loader";
+    const header = document.createElement("div");
+    header.className = "translation-loader-header";
+    const text = document.createElement("p");
+    text.className = "page-reader-status";
+    text.textContent = message;
+    header.append(createSpinner(), text);
+    const lines = document.createElement("div");
+    lines.className = "skeleton-lines";
+    lines.setAttribute("aria-hidden", "true");
+    ["skeleton-line", "skeleton-line medium", "skeleton-line short"].forEach((cls) => {
+      const bar = document.createElement("div");
+      bar.className = cls;
+      lines.appendChild(bar);
+    });
+    loader.append(header, lines);
+    return loader;
+  }
+
+  function renderLoadingSkeletons(count = 3) {
+    listEl.replaceChildren();
+    for (let index = 0; index < count; index += 1) {
+      const card = document.createElement("li");
+      card.className = "skeleton-card";
+      card.appendChild(
+        createTranslationLoader("國立臺中科技大學 ကြေငြာချက်များကို ရယူပြီး ဘာသာပြန်နေပါသည်…")
+      );
+      listEl.appendChild(card);
+    }
+  }
+
+  function stopAutoTranslatePolling() {
+    if (autoTranslatePollTimer !== null) {
+      window.clearInterval(autoTranslatePollTimer);
+      autoTranslatePollTimer = null;
+    }
+  }
+
+  function updateAutoTranslateBanner(status) {
+    if (!autoBannerEl || !autoTextEl) return;
+    if (status && status.in_progress) {
+      const completed = Number(status.completed || 0);
+      const total = Number(status.total || 0);
+      const modelSuffix = status.model ? ` (${status.model})` : "";
+      const progressText = total > 0 ? ` (${completed}/${total})` : "";
+      autoTextEl.textContent = `ကျောင်းကြေငြာချက် အပြည့်အစုံများကို အလိုအလျောက် ဘာသာပြန်နေပါသည်${progressText}${modelSuffix}…`;
+      autoBannerEl.hidden = false;
+    } else {
+      autoBannerEl.hidden = true;
+    }
+  }
+
+  async function pollAutoTranslateStatus() {
+    try {
+      const resp = await fetch("/api/school/translate-status", {
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const status = await resp.json();
+      updateAutoTranslateBanner(status);
+      if (!status.in_progress) {
+        stopAutoTranslatePolling();
+      }
+    } catch {
+      stopAutoTranslatePolling();
+      if (autoBannerEl) autoBannerEl.hidden = true;
+    }
+  }
+
+  function startAutoTranslatePolling() {
+    pollAutoTranslateStatus();
+    if (autoTranslatePollTimer === null) {
+      autoTranslatePollTimer = window.setInterval(pollAutoTranslateStatus, 3500);
+    }
+  }
 
   function filteredAnnouncements() {
     const q = state.query.trim().toLowerCase();
@@ -110,24 +198,26 @@
       const translateBtn = document.createElement("button");
       translateBtn.type = "button";
       translateBtn.className = "translate-button";
-      translateBtn.textContent = "စာမျက်နှာအပြည့် ဘာသာပြန်မည်";
+      translateBtn.textContent = item.has_saved_page
+        ? "သိမ်းထားပြီးသား အပြည့်အစုံ ဖတ်ရန်"
+        : "စာမျက်နှာအပြည့် ဘာသာပြန်မည်";
 
       let loadedFullPage = false;
       translateBtn.addEventListener("click", async () => {
         if (loadedFullPage) {
           readerBox.hidden = !readerBox.hidden;
           translateBtn.textContent = readerBox.hidden
-            ? "စာမျက်နှာအပြည့် ဖတ်မည်"
+            ? "သိမ်းထားပြီးသား အပြည့်အစုံ ဖတ်ရန်"
             : "စာမျက်နှာအပြည့် ပိတ်မည်";
           return;
         }
         translateBtn.disabled = true;
+        translateBtn.classList.add("is-translating");
+        translateBtn.replaceChildren(createSpinner(), document.createTextNode("ဘာသာပြန်နေပါသည်…"));
         readerBox.hidden = false;
-        readerBox.replaceChildren();
-        const loading = document.createElement("p");
-        loading.className = "page-reader-status";
-        loading.textContent = "ကျောင်းကြေငြာချက် အပြည့်အစုံကို ဘာသာပြန်နေပါသည်…";
-        readerBox.appendChild(loading);
+        readerBox.replaceChildren(
+          createTranslationLoader("ကျောင်းကြေငြာချက် အပြည့်အစုံကို ဘာသာပြန်နေပါသည်…")
+        );
         try {
           const resp = await fetch("/api/news/translate-page", {
             method: "POST",
@@ -151,7 +241,9 @@
             p.textContent = text;
             readerBox.appendChild(p);
           });
+          item.has_saved_page = true;
           loadedFullPage = true;
+          translateBtn.classList.remove("is-translating");
           translateBtn.textContent = "စာမျက်နှာအပြည့် ပိတ်မည်";
         } catch (err) {
           readerBox.replaceChildren();
@@ -159,6 +251,8 @@
           errEl.className = "page-reader-status";
           errEl.textContent = err instanceof Error ? err.message : "ဘာသာပြန်၍မရသေးပါ။";
           readerBox.appendChild(errEl);
+          translateBtn.classList.remove("is-translating");
+          translateBtn.textContent = "စာမျက်နှာအပြည့် ဘာသာပြန်မည်";
         } finally {
           translateBtn.disabled = false;
         }
@@ -187,8 +281,11 @@
 
   async function loadSchoolNews(forceRefresh = false) {
     statusEl.className = "status-message";
-    statusEl.textContent = "國立臺中科技大學 ကြေငြာချက်များကို ရယူနေပါသည်…";
+    statusEl.textContent = "國立臺中科技大學 ကြေငြာချက်များကို ရယူပြီး ဘာသာပြန်နေပါသည်…";
     if (refreshBtn) refreshBtn.disabled = true;
+    if (!state.announcements.length || forceRefresh) {
+      renderLoadingSkeletons(3);
+    }
     try {
       const url = forceRefresh ? "/api/school/news?force_refresh=true" : "/api/school/news";
       const response = await fetch(url, { headers: { Accept: "application/json" } });
@@ -201,6 +298,11 @@
         ? `${data.provider || "NUTC"} မှ ကျောင်းကြေငြာချက် ${state.announcements.length} ပုဒ် ရရှိထားပါသည်။${errText}`
         : `ကျောင်းကြေငြာချက် မတွေ့သေးပါ။${errText}`;
       renderAnnouncements();
+      if (data.auto_translate && data.auto_translate.active) {
+        startAutoTranslatePolling();
+      } else {
+        pollAutoTranslateStatus();
+      }
     } catch {
       statusEl.className = "status-message error";
       statusEl.textContent = "ကျောင်းကြေငြာချက်များကို ရယူ၍မရသေးပါ။ အပေါ်ရှိ တရားဝင် Website / Facebook လင့်ခ်မှ တိုက်ရိုက်ကြည့်နိုင်ပါသည်။";

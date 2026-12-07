@@ -10,6 +10,8 @@ const elements = {
   refresh: document.querySelector("#refresh-button"),
   newsList: document.querySelector("#news-list"),
   newsStatus: document.querySelector("#news-status"),
+  autoTranslateBanner: document.querySelector("#auto-translate-banner"),
+  autoTranslateText: document.querySelector("#auto-translate-text"),
   progressCount: document.querySelector("#progress-count"),
   progressBar: document.querySelector("#progress-bar"),
   reminderPanel: document.querySelector(".reminder-panel"),
@@ -26,6 +28,8 @@ let activeFilter = "all";
 let state = loadState();
 const translatedPages = new Map();
 const expandedPageIds = new Set();
+const translatingPageIds = new Set();
+let autoTranslatePollTimer = null;
 
 function loadState() {
   const fallback = { readIds: [], completedDates: {}, lastNotificationDate: null };
@@ -113,7 +117,79 @@ async function fetchJson(url, options = {}) {
   return payload;
 }
 
+function createSpinner() {
+  const spinner = makeElement("span", "translate-spinner");
+  spinner.setAttribute("aria-hidden", "true");
+  return spinner;
+}
+
+function createTranslationLoader(message) {
+  const loader = makeElement("div", "translation-loader");
+  const header = makeElement("div", "translation-loader-header");
+  header.append(createSpinner(), makeElement("p", "page-reader-status", message));
+  const lines = makeElement("div", "skeleton-lines");
+  lines.setAttribute("aria-hidden", "true");
+  lines.append(
+    makeElement("div", "skeleton-line"),
+    makeElement("div", "skeleton-line medium"),
+    makeElement("div", "skeleton-line short"),
+  );
+  loader.append(header, lines);
+  return loader;
+}
+
+function renderNewsSkeletons(count = 3) {
+  elements.newsList.replaceChildren();
+  for (let index = 0; index < count; index += 1) {
+    const card = makeElement("li", "skeleton-card");
+    card.append(createTranslationLoader("သတင်းများကို ရယူပြီး မြန်မာဘာသာပြန်နေပါသည်…"));
+    elements.newsList.append(card);
+  }
+}
+
+function stopAutoTranslatePolling() {
+  if (autoTranslatePollTimer !== null) {
+    window.clearInterval(autoTranslatePollTimer);
+    autoTranslatePollTimer = null;
+  }
+}
+
+function updateAutoTranslateBanner(status) {
+  if (!elements.autoTranslateBanner || !elements.autoTranslateText) return;
+  if (status && status.in_progress) {
+    const completed = Number(status.completed || 0);
+    const total = Number(status.total || 0);
+    const modelSuffix = status.model ? ` (${status.model})` : "";
+    const progressText = total > 0 ? ` (${completed}/${total})` : "";
+    elements.autoTranslateText.textContent = `သတင်းအပြည့်အစုံများကို အလိုအလျောက် ဘာသာပြန်နေပါသည်${progressText}${modelSuffix}…`;
+    elements.autoTranslateBanner.hidden = false;
+  } else {
+    elements.autoTranslateBanner.hidden = true;
+  }
+}
+
+async function pollAutoTranslateStatus() {
+  try {
+    const status = await fetchJson("/api/news/translate-status");
+    updateAutoTranslateBanner(status);
+    if (!status.in_progress) {
+      stopAutoTranslatePolling();
+    }
+  } catch (_error) {
+    stopAutoTranslatePolling();
+    if (elements.autoTranslateBanner) elements.autoTranslateBanner.hidden = true;
+  }
+}
+
+function startAutoTranslatePolling() {
+  pollAutoTranslateStatus();
+  if (autoTranslatePollTimer === null) {
+    autoTranslatePollTimer = window.setInterval(pollAutoTranslateStatus, 3500);
+  }
+}
+
 async function loadTranslatedPage(article, buttonElement, containerElement) {
+  if (translatingPageIds.has(article.id)) return;
   if (expandedPageIds.has(article.id) && translatedPages.has(article.id)) {
     expandedPageIds.delete(article.id);
     renderNews();
@@ -124,11 +200,13 @@ async function loadTranslatedPage(article, buttonElement, containerElement) {
     renderNews();
     return;
   }
+  translatingPageIds.add(article.id);
   buttonElement.disabled = true;
-  buttonElement.textContent = "ဘာသာပြန်နေပါသည်…";
+  buttonElement.classList.add("is-translating");
+  buttonElement.replaceChildren(createSpinner(), document.createTextNode("ဘာသာပြန်နေပါသည်…"));
   containerElement.hidden = false;
   containerElement.replaceChildren(
-    makeElement("p", "page-reader-status", "မူရင်းသတင်းစာမျက်နှာကို ရယူပြီး မြန်မာဘာသာပြန်နေပါသည်…")
+    createTranslationLoader("မူရင်းသတင်းစာမျက်နှာကို ရယူပြီး မြန်မာဘာသာပြန်နေပါသည်…")
   );
   try {
     const payload = await fetchJson("/api/news/translate-page", {
@@ -136,15 +214,18 @@ async function loadTranslatedPage(article, buttonElement, containerElement) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: article.url, title: article.original_title || article.title }),
     });
+    translatingPageIds.delete(article.id);
     translatedPages.set(article.id, payload);
     expandedPageIds.add(article.id);
     article.has_saved_page = true;
     setRead(article.id, true);
   } catch (error) {
+    translatingPageIds.delete(article.id);
     containerElement.replaceChildren(
       makeElement("p", "translation-note", `${error.message} — မူရင်းသတင်းလင့်ခ်တွင် တိုက်ရိုက်ဖတ်နိုင်ပါသည်။`)
     );
     buttonElement.disabled = false;
+    buttonElement.classList.remove("is-translating");
     buttonElement.textContent = "သတင်းအပြည့်အစုံ ဘာသာပြန်ဖတ်ရန်";
   }
 }
@@ -169,7 +250,10 @@ function setStatus(element, message, isError = false) {
 async function loadNews(forceRefresh = false) {
   elements.refresh.disabled = true;
   elements.refresh.textContent = "ရယူနေပါသည်…";
-  setStatus(elements.newsStatus, "နောက်ဆုံးသတင်းများကို ရယူနေပါသည်…");
+  setStatus(elements.newsStatus, "နောက်ဆုံးသတင်းများကို ရယူပြီး ဘာသာပြန်နေပါသည်…");
+  if (!articles.length || forceRefresh) {
+    renderNewsSkeletons(3);
+  }
   try {
     const payload = await fetchJson(`/api/news${forceRefresh ? "?force_refresh=true" : ""}`);
     articles = Array.isArray(payload.articles) ? payload.articles.slice(0, 10) : [];
@@ -179,6 +263,11 @@ async function loadNews(forceRefresh = false) {
     setStatus(elements.newsStatus, [...notes, provider, updated].filter(Boolean).join(" · "), notes.length > 0);
     renderNews();
     updateCompletion();
+    if (payload.auto_translate && payload.auto_translate.active) {
+      startAutoTranslatePolling();
+    } else {
+      pollAutoTranslateStatus();
+    }
   } catch (error) {
     articles = [];
     renderNews();
@@ -232,16 +321,28 @@ function renderNews() {
     const actions = makeElement("div", "news-actions");
     const readerPanel = makeElement("div", "page-reader");
     const savedPage = translatedPages.get(article.id);
+    const isTranslating = translatingPageIds.has(article.id);
     const isExpanded = expandedPageIds.has(article.id) && Boolean(savedPage);
-    readerPanel.hidden = !isExpanded;
+    readerPanel.hidden = !isExpanded && !isTranslating;
 
     const translateBtnLabel = isExpanded
       ? "အပြည့်အစုံ ပိတ်မည်"
       : (article.has_saved_page || savedPage)
         ? "သိမ်းထားပြီးသား အပြည့်အစုံ ဖတ်ရန်"
         : "သတင်းအပြည့်အစုံ ဘာသာပြန်ဖတ်ရန်";
-    const translateButton = makeElement("button", "translate-button", translateBtnLabel);
+    const translateButton = makeElement(
+      "button",
+      `translate-button${isTranslating ? " is-translating" : ""}`,
+      isTranslating ? undefined : translateBtnLabel
+    );
     translateButton.type = "button";
+    if (isTranslating) {
+      translateButton.disabled = true;
+      translateButton.replaceChildren(createSpinner(), document.createTextNode("ဘာသာပြန်နေပါသည်…"));
+      readerPanel.append(
+        createTranslationLoader("မူရင်းသတင်းစာမျက်နှာကို ရယူပြီး မြန်မာဘာသာပြန်နေပါသည်…")
+      );
+    }
     translateButton.addEventListener("click", () => loadTranslatedPage(article, translateButton, readerPanel));
 
     const link = makeElement("a", "news-link", "မူရင်းသတင်း ဖတ်ရန်");
