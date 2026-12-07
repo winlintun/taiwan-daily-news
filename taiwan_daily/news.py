@@ -1,0 +1,552 @@
+"""Google News RSS aggregation and best-effort Burmese translation."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html
+import logging
+import os
+import re
+import sqlite3
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+import defusedxml.ElementTree as ET
+import httpx
+
+from harness.env_loader import load_dotenv_file
+from taiwan_daily.storage import ArticleStorage, SQLiteStorage
+
+logger = logging.getLogger(__name__)
+GOOGLE_NEWS_URL = "https://news.google.com/rss/search"
+WORLD_NEWS_URL = "https://api.worldnewsapi.com/search-news"
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+MYMEMORY_TRANSLATE_URL = "https://api.mymemory.translated.net/get"
+DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
+
+
+@dataclass(frozen=True)
+class CategorySpec:
+    """A requested news category and its Google News query."""
+
+    query: str
+    label: str
+    world_query: str = ""
+
+
+CATEGORY_QUERIES: dict[str, CategorySpec] = {
+    "technology": CategorySpec(
+        "台灣 科技 when:2d", "နည်းပညာ", "(台灣 OR 臺灣) (科技 OR 技術)"
+    ),
+    "media": CategorySpec(
+        "台灣 媒體 新聞 when:2d", "မီဒီယာ", "(台灣 OR 臺灣) (媒體 OR 新聞)"
+    ),
+    "government": CategorySpec(
+        "台灣 政府 政策 when:2d", "အစိုးရ", "(台灣 OR 臺灣) (政府 OR 政策)"
+    ),
+    "music": CategorySpec(
+        "台灣 音樂 when:3d", "ဂီတ", "(台灣 OR 臺灣) (音樂 OR 歌曲)"
+    ),
+    "ai": CategorySpec(
+        "台灣 AI 人工智慧 when:2d", "AI ဉာဏ်ရည်တု", "(台灣 OR 臺灣) (AI OR 人工智慧)"
+    ),
+    "cybersecurity": CategorySpec(
+        "台灣 資安 駭客 when:3d", "ဆိုက်ဘာလုံခြုံရေး", "(台灣 OR 臺灣) (資安 OR 駭客)"
+    ),
+    "student": CategorySpec(
+        "台灣 學生 校園 when:3d", "ကျောင်းသား", "(台灣 OR 臺灣) (學生 OR 校園)"
+    ),
+}
+
+
+@dataclass
+class Article:
+    """A real RSS story; no article content is generated locally."""
+
+    id: str
+    title: str
+    original_title: str
+    summary: str
+    url: str
+    source: str
+    source_url: str
+    category: str
+    category_label: str
+    published_at: datetime
+    original_summary: str | None = None
+    translated: bool = False
+    translation_error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "original_title": self.original_title,
+            "summary": self.summary,
+            "url": self.url,
+            "source": self.source,
+            "source_url": self.source_url,
+            "category": self.category,
+            "category_label": self.category_label,
+            "published_at": self.published_at.isoformat(),
+            "translated": self.translated,
+            "translation_error": self.translation_error,
+        }
+
+
+def _plain_text(value: str) -> str:
+    without_tags = re.sub(r"<[^>]*>", " ", html.unescape(value))
+    return " ".join(html.unescape(without_tags).split())
+
+
+def _normal_url(url: str) -> str:
+    parts = urlsplit(url.strip())
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, "", ""))
+
+
+def _article_id(url: str, guid: str) -> str:
+    identity = guid.strip() or _normal_url(url)
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+
+
+def _published_at(value: str) -> datetime:
+    parsed = parsedate_to_datetime(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def parse_rss(xml_text: str, category: str) -> list[Article]:
+    """Parse valid RSS items and skip incomplete entries without inventing data."""
+
+    spec = CATEGORY_QUERIES.get(category, CategorySpec("", category))
+    root = ET.fromstring(xml_text)
+    articles: list[Article] = []
+    for item in root.findall(".//item"):
+        raw_title = (item.findtext("title") or "").strip()
+        url = (item.findtext("link") or "").strip()
+        published = (item.findtext("pubDate") or "").strip()
+        if not raw_title or not url.startswith(("https://", "http://")) or not published:
+            continue
+        try:
+            published_at = _published_at(published)
+        except (TypeError, ValueError):
+            continue
+        source_node = item.find("source")
+        source = (source_node.text or "").strip() if source_node is not None else ""
+        source_url = source_node.get("url", "") if source_node is not None else ""
+        title = raw_title
+        if source and title.endswith(f" - {source}"):
+            title = title[: -len(f" - {source}")].strip()
+        summary = _plain_text(item.findtext("description") or "")
+        if title.casefold() in summary.casefold():
+            summary = ""
+        guid = (item.findtext("guid") or "").strip()
+        articles.append(
+            Article(
+                id=_article_id(url, guid),
+                title=title,
+                original_title=title,
+                summary=summary,
+                url=url,
+                source=source or "အမည်မသိ သတင်းရင်းမြစ်",
+                source_url=source_url,
+                category=category,
+                category_label=spec.label,
+                published_at=published_at,
+            )
+        )
+    return articles
+
+
+def parse_world_news(payload: dict[str, Any], category: str) -> list[Article]:
+    """Normalize WorldNewsAPI results into the shared article contract."""
+
+    spec = CATEGORY_QUERIES.get(category, CategorySpec("", category))
+    articles: list[Article] = []
+    for item in payload.get("news", []):
+        title = str(item.get("title") or "").strip()
+        url = str(item.get("url") or "").strip()
+        published = str(item.get("publish_date") or "").strip()
+        if not title or not url.startswith(("https://", "http://")) or not published:
+            continue
+        try:
+            published_at = datetime.strptime(published, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        except ValueError:
+            continue
+        parts = urlsplit(url)
+        source = parts.netloc.removeprefix("www.")
+        articles.append(
+            Article(
+                id=_article_id(url, str(item.get("id") or "")),
+                title=title,
+                original_title=title,
+                summary=_plain_text(str(item.get("summary") or ""))[:600],
+                url=url,
+                source=source or "WorldNewsAPI",
+                source_url=f"{parts.scheme}://{parts.netloc}",
+                category=category,
+                category_label=spec.label,
+                published_at=published_at,
+            )
+        )
+    return articles
+
+
+def select_latest_articles(articles: list[Article], limit: int = 10) -> list[Article]:
+    """Sort newest first and remove duplicate links or same-source headlines."""
+
+    ordered = sorted(articles, key=lambda article: article.published_at, reverse=True)
+    selected: list[Article] = []
+    seen_urls: set[str] = set()
+    seen_stories: set[tuple[str, str]] = set()
+    for article in ordered:
+        url_key = _normal_url(article.url)
+        story_key = (article.original_title.casefold(), article.source.casefold())
+        if url_key in seen_urls or story_key in seen_stories:
+            continue
+        seen_urls.add(url_key)
+        seen_stories.add(story_key)
+        selected.append(article)
+        if len(selected) == limit:
+            break
+    return selected
+
+
+def parse_gemini_translate_response(payload: dict[str, Any]) -> str:
+    """Extract translation text and reject blocked or empty Gemini responses."""
+
+    if payload.get("promptFeedback", {}).get("blockReason"):
+        raise ValueError("Gemini blocked the translation request")
+    try:
+        candidate = payload["candidates"][0]
+        if candidate.get("finishReason") not in (None, "STOP"):
+            raise ValueError("Gemini did not complete the translation")
+        translated = "".join(
+            str(part.get("text", "")) for part in candidate["content"]["parts"]
+        ).strip()
+    except (IndexError, KeyError, TypeError) as exc:
+        raise ValueError("Unexpected Gemini translation response") from exc
+    if not translated:
+        raise ValueError("Empty Gemini translation response")
+    return translated
+
+
+def _require_burmese(text: str) -> str:
+    """Reject model/provider responses that did not actually use Burmese script."""
+
+    if not re.search(r"[\u1000-\u109f]", text):
+        raise ValueError("Translation response is not Burmese")
+    return text
+
+
+def parse_mymemory_translate_response(payload: dict[str, Any]) -> str:
+    """Validate and extract a MyMemory translation, including quota warnings."""
+
+    if int(payload.get("responseStatus", 0)) != 200 or payload.get("quotaFinished"):
+        raise ValueError("MyMemory translation unavailable")
+    translated = str(payload.get("responseData", {}).get("translatedText", "")).strip()
+    upper = translated.upper()
+    if not translated or any(
+        warning in upper
+        for warning in ("MYMEMORY WARNING", "QUERY LENGTH LIMIT", "INVALID SOURCE", "INVALID TARGET")
+    ):
+        raise ValueError("MyMemory returned no usable translation")
+    return _require_burmese(html.unescape(translated))
+
+
+class MyMemoryTranslator:
+    """Translate through MyMemory, serializing requests to reduce rate limiting."""
+
+    def __init__(self, client: httpx.AsyncClient) -> None:
+        self.client = client
+        self._lock = asyncio.Lock()
+
+    async def __call__(self, text: str) -> str:
+        async with self._lock:
+            response = await self.client.get(
+                MYMEMORY_TRANSLATE_URL,
+                params={"q": text, "langpair": "zh-TW|my"},
+            )
+            response.raise_for_status()
+            translated = parse_mymemory_translate_response(response.json())
+            if translated == text:
+                raise ValueError("Translation provider returned the source text")
+            return translated
+
+
+class FallbackTranslator:
+    """Try translation providers in order and report failure to the caller."""
+
+    def __init__(self, translators: list[Callable[[str], Awaitable[str]]]) -> None:
+        self.translators = translators
+
+    async def __call__(self, text: str) -> str:
+        last_error: Exception | None = None
+        for translator in self.translators:
+            try:
+                return await translator(text)
+            except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError, KeyError, IndexError) as exc:
+                last_error = exc
+                logger.warning("Translation provider failed: %s", type(exc).__name__)
+        raise ValueError("All translation providers failed") from last_error
+
+
+class GeminiTranslator:
+    """Translate with Gemini while keeping the API key out of URLs and logs."""
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        api_key: str,
+        model: str = DEFAULT_GEMINI_MODEL,
+    ) -> None:
+        self.client = client
+        self.api_key = api_key
+        self.model = model
+
+    async def __call__(self, text: str) -> str:
+        if not self.api_key:
+            raise OSError("Missing GEMINI_API_KEY")
+        response = await self.client.post(
+            f"{GEMINI_API_URL}/{self.model}:generateContent",
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
+            json={
+                "system_instruction": {
+                    "parts": [
+                        {
+                            "text": (
+                                "You are a professional news translator. Translate the user's "
+                                "Traditional Chinese (Taiwan) text into natural, concise Burmese "
+                                "(my). Preserve names, numbers, and factual meaning. Return only "
+                                "the Burmese translation with no notes or quotation marks."
+                            )
+                        }
+                    ]
+                },
+                "contents": [{"role": "user", "parts": [{"text": text}]}],
+                "generationConfig": {"temperature": 0, "maxOutputTokens": 512},
+            },
+        )
+        response.raise_for_status()
+        translated = _require_burmese(parse_gemini_translate_response(response.json()))
+        if translated == text:
+            raise ValueError("Gemini returned the source text")
+        return translated
+
+
+async def translate_articles(
+    articles: list[Article], translator: Callable[[str], Awaitable[str]]
+) -> list[Article]:
+    """Translate selected stories, explicitly retaining originals on failure."""
+
+    async def translate(article: Article) -> None:
+        if article.original_summary is None:
+            article.original_summary = article.summary
+        try:
+            title = await translator(article.original_title)
+            summary = await translator(article.summary) if article.summary else ""
+            article.title = title
+            article.summary = summary
+            article.translated = True
+            article.translation_error = None
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError, KeyError, IndexError):
+            article.title = article.original_title
+            article.translated = False
+            article.translation_error = "ဘာသာပြန် မရသေးပါ"
+
+    await asyncio.gather(*(translate(article) for article in articles))
+    return articles
+
+
+async def translate_with_storage(
+    articles: list[Article],
+    translator: Callable[[str], Awaitable[str]],
+    storage: ArticleStorage,
+    provider: str,
+) -> dict[str, int]:
+    """Reuse stored translations and keep database failures away from reading."""
+
+    stats = {"cached_count": 0, "stored_count": 0, "errors": 0}
+    try:
+        cached = storage.get_translations([article.url for article in articles], "my")
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("Translation cache read failed: %s", type(exc).__name__)
+        cached = {}
+        stats["errors"] += 1
+
+    pending: list[Article] = []
+    for article in articles:
+        if article.original_summary is None:
+            article.original_summary = article.summary
+        saved = cached.get(article.url)
+        if saved:
+            article.title = saved["title"]
+            article.summary = saved["summary"]
+            article.translated = True
+            article.translation_error = None
+            stats["cached_count"] += 1
+        else:
+            pending.append(article)
+
+    await translate_articles(pending, translator)
+    try:
+        stats["stored_count"] = storage.save_articles(articles, provider)
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("Translation cache write failed: %s", type(exc).__name__)
+        stats["errors"] += 1
+    return stats
+
+
+class NewsService:
+    """Fetch all category feeds concurrently with a short in-memory cache."""
+
+    def __init__(
+        self,
+        cache_seconds: int = 1800,
+        storage: ArticleStorage | None = None,
+    ) -> None:
+        load_dotenv_file(Path(__file__).resolve().parents[1] / ".env")
+        self.cache_seconds = cache_seconds
+        self.gemini_api_key = os.getenv("GEMINI_API_KEY", "")
+        self.gemini_model = os.getenv("TAIWAN_DAILY_GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+        self.world_news_api_key = os.getenv("WORLD_NEWS_API_KEY", "")
+        self.storage = storage or SQLiteStorage(
+            Path(__file__).resolve().parents[1] / "instance" / "taiwan_daily.sqlite3"
+        )
+        self._cached: dict[str, Any] | None = None
+        self._expires_at = 0.0
+        self._lock = asyncio.Lock()
+
+    async def get_news(self, force_refresh: bool = False) -> dict[str, Any]:
+        if not force_refresh and self._cached and time.monotonic() < self._expires_at:
+            return self._cached
+        async with self._lock:
+            if not force_refresh and self._cached and time.monotonic() < self._expires_at:
+                return self._cached
+            try:
+                result = await self._fetch()
+            except httpx.HTTPError:
+                logger.exception("Taiwan news fetch failed")
+                if self._cached:
+                    return {
+                        **self._cached,
+                        "stale": True,
+                        "errors": ["သတင်းအသစ် ယူ၍မရသေးသဖြင့် ယခင်သတင်းများကို ပြထားပါသည်။"],
+                    }
+                return {
+                    "articles": [],
+                    "fetched_at": datetime.now(UTC).isoformat(),
+                    "errors": ["သတင်းရင်းမြစ်များကို ယခုအချိန်တွင် ချိတ်ဆက်၍မရပါ။"],
+                    "total": 0,
+                    "stale": False,
+                }
+            self._cached = result
+            self._expires_at = time.monotonic() + self.cache_seconds
+            return result
+
+    async def _fetch_world_news(self, client: httpx.AsyncClient) -> list[Article]:
+        if not self.world_news_api_key:
+            raise OSError("Missing WORLD_NEWS_API_KEY")
+
+        async def fetch_category(category: str, spec: CategorySpec) -> list[Article]:
+            response = await client.get(
+                WORLD_NEWS_URL,
+                params={
+                    "text": spec.world_query,
+                    "source-country": "tw",
+                    "language": "zh",
+                    "sort": "publish-time",
+                    "sort-direction": "DESC",
+                    "number": 10,
+                },
+                headers={"x-api-key": self.world_news_api_key},
+            )
+            response.raise_for_status()
+            return parse_world_news(response.json(), category)
+
+        results = await asyncio.gather(
+            *(fetch_category(category, spec) for category, spec in CATEGORY_QUERIES.items()),
+            return_exceptions=True,
+        )
+        articles: list[Article] = []
+        for category, result in zip(CATEGORY_QUERIES, results, strict=True):
+            if isinstance(result, BaseException):
+                logger.warning("WorldNewsAPI category %s failed: %s", category, type(result).__name__)
+            else:
+                articles.extend(result)
+        if not articles:
+            raise ValueError("WorldNewsAPI returned no usable articles")
+        return articles
+
+    async def _fetch_google_news(
+        self, client: httpx.AsyncClient
+    ) -> tuple[list[Article], list[str]]:
+        async def fetch_category(category: str, spec: CategorySpec) -> list[Article]:
+            response = await client.get(
+                GOOGLE_NEWS_URL,
+                params={"q": spec.query, "hl": "zh-TW", "gl": "TW", "ceid": "TW:zh-Hant"},
+            )
+            response.raise_for_status()
+            return parse_rss(response.text, category)
+
+        results = await asyncio.gather(
+            *(fetch_category(category, spec) for category, spec in CATEGORY_QUERIES.items()),
+            return_exceptions=True,
+        )
+        articles: list[Article] = []
+        errors: list[str] = []
+        for (category, spec), result in zip(CATEGORY_QUERIES.items(), results, strict=True):
+            if isinstance(result, BaseException):
+                logger.warning("News category %s failed: %s", category, type(result).__name__)
+                errors.append(f"{spec.label} သတင်းယူ၍မရပါ။")
+            else:
+                articles.extend(result)
+        return articles, errors
+
+    async def _fetch_articles(
+        self, client: httpx.AsyncClient
+    ) -> tuple[list[Article], list[str], str]:
+        errors: list[str] = []
+        if self.world_news_api_key:
+            try:
+                articles = await self._fetch_world_news(client)
+                return articles, errors, "WorldNewsAPI"
+            except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+                logger.warning("WorldNewsAPI failed, using RSS: %s", type(exc).__name__)
+                errors.append("WorldNewsAPI ချိတ်ဆက်မှု မရသဖြင့် Google News RSS ကို သုံးထားပါသည်။")
+        articles, rss_errors = await self._fetch_google_news(client)
+        return articles, [*errors, *rss_errors], "Google News RSS"
+
+    async def _fetch(self) -> dict[str, Any]:
+        timeout = httpx.Timeout(15.0, connect=8.0)
+        headers = {"User-Agent": "TaiwanDailyReading/1.0 (personal news reader)"}
+        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+            articles, errors, provider = await self._fetch_articles(client)
+            selected = select_latest_articles(articles, limit=10)
+            gemini = GeminiTranslator(
+                client,
+                api_key=self.gemini_api_key,
+                model=self.gemini_model,
+            )
+            translator = FallbackTranslator([gemini, MyMemoryTranslator(client)])
+            storage_stats = await translate_with_storage(
+                selected, translator, self.storage, provider
+            )
+        return {
+            "articles": [article.to_dict() for article in selected],
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "errors": errors,
+            "provider": provider,
+            "storage": {"backend": self.storage.backend_name, **storage_stats},
+            "total": len(selected),
+            "stale": False,
+        }

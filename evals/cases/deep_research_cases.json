@@ -1,0 +1,10 @@
+[
+  {
+    "id": "deep_research_cross_verified_citations",
+    "suite": "deep_research",
+    "query": "SQLite WAL concurrency best practices",
+    "min_sources": 2,
+    "expect_cross_verified": true,
+    "expect_citation_token": "[[Source 1:"
+  }
+]

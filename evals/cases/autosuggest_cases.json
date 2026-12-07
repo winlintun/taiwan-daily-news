@@ -1,0 +1,23 @@
+[
+  {
+    "id": "autosuggest_bugfix",
+    "suite": "autosuggest",
+    "title": "Fix Stripe checkout timeout bug",
+    "expect_source_prefix": "offline-rule:bugfix",
+    "expect_goal_contains": "Fix root cause"
+  },
+  {
+    "id": "autosuggest_agent",
+    "suite": "autosuggest",
+    "title": "Build MCP AI automation agent",
+    "expect_source_prefix": "offline-rule:agent",
+    "expect_goal_contains": "Automate workflow"
+  },
+  {
+    "id": "autosuggest_frontend",
+    "suite": "autosuggest",
+    "title": "Build React analytics dashboard UI",
+    "expect_source_prefix": "offline-rule:frontend",
+    "expect_goal_contains": "interface"
+  }
+]

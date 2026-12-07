@@ -1,0 +1,362 @@
+"use strict";
+
+const STORAGE_KEY = "taiwanDaily.reading.v1";
+const REMINDER_TIME = "08:00";
+const REMINDER_MINUTES = 8 * 60;
+const TIME_ZONE = "Asia/Taipei";
+
+const elements = {
+  date: document.querySelector("#taiwan-date"),
+  refresh: document.querySelector("#refresh-button"),
+  newsList: document.querySelector("#news-list"),
+  newsStatus: document.querySelector("#news-status"),
+  progressCount: document.querySelector("#progress-count"),
+  progressBar: document.querySelector("#progress-bar"),
+  reminderPanel: document.querySelector(".reminder-panel"),
+  reminderStatus: document.querySelector("#reminder-status"),
+  notificationButton: document.querySelector("#notification-button"),
+  weatherStatus: document.querySelector("#weather-status"),
+  currentWeather: document.querySelector("#current-weather"),
+  weatherForecast: document.querySelector("#weather-forecast"),
+  weatherSource: document.querySelector("#weather-source"),
+};
+
+let articles = [];
+let activeFilter = "all";
+let state = loadState();
+
+function loadState() {
+  const fallback = { readIds: [], completedDates: {}, lastNotificationDate: null };
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+    if (!saved || typeof saved !== "object") return fallback;
+    return {
+      readIds: Array.isArray(saved.readIds) ? saved.readIds.filter((id) => typeof id === "string") : [],
+      completedDates: saved.completedDates && typeof saved.completedDates === "object" ? saved.completedDates : {},
+      lastNotificationDate: typeof saved.lastNotificationDate === "string" ? saved.lastNotificationDate : null,
+    };
+  } catch (_error) {
+    return fallback;
+  }
+}
+
+function saveState() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (_error) {
+    elements.reminderStatus.textContent = "Browser သိမ်းဆည်းခွင့် မရသေးပါ။ ဖတ်ပြီးမှုကို ယခုအကြိမ်အတွက်သာ မှတ်ထားပါမည်။";
+  }
+}
+
+function taiwanNow(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
+  return {
+    date: `${values.year}-${values.month}-${values.day}`,
+    minutes: Number(values.hour) * 60 + Number(values.minute),
+  };
+}
+
+function makeElement(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function createWeatherIcon(kind = "cloud") {
+  const allowed = ["sun", "cloud-sun", "cloud", "fog", "drizzle", "rain", "snow", "thunder"];
+  const selected = allowed.includes(kind) ? kind : "cloud";
+  const icon = makeElement("span", `weather-icon weather-icon-${selected}`);
+  icon.setAttribute("aria-hidden", "true");
+
+  if (selected === "sun" || selected === "cloud-sun") {
+    icon.append(makeElement("span", "weather-sun"));
+  }
+  if (selected !== "sun") {
+    icon.append(makeElement("span", "weather-cloud"));
+  }
+  if (selected === "drizzle" || selected === "rain") {
+    const drops = makeElement("span", "weather-drops");
+    for (let index = 0; index < 3; index += 1) drops.append(document.createElement("i"));
+    icon.append(drops);
+  }
+  if (selected === "snow") {
+    const flakes = makeElement("span", "weather-flakes");
+    for (let index = 0; index < 3; index += 1) flakes.append(document.createElement("i"));
+    icon.append(flakes);
+  }
+  if (selected === "thunder") icon.append(makeElement("span", "weather-bolt"));
+  if (selected === "fog") {
+    const fog = makeElement("span", "weather-fog-lines");
+    for (let index = 0; index < 3; index += 1) fog.append(document.createElement("i"));
+    icon.append(fog);
+  }
+  return icon;
+}
+
+async function fetchJson(url) {
+  const response = await fetch(url, { headers: { Accept: "application/json" } });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.detail || "ဝန်ဆောင်မှုကို ချိတ်ဆက်၍မရပါ။");
+  return payload;
+}
+
+function formatDate(value, includeTime = true) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "ရက်စွဲမသိ";
+  return new Intl.DateTimeFormat("my-MM", {
+    timeZone: TIME_ZONE,
+    month: "short",
+    day: "numeric",
+    ...(includeTime ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" } : {}),
+  }).format(date);
+}
+
+function setStatus(element, message, isError = false) {
+  element.textContent = message;
+  element.classList.toggle("error", isError);
+  element.hidden = !message;
+}
+
+async function loadNews(forceRefresh = false) {
+  elements.refresh.disabled = true;
+  elements.refresh.textContent = "ရယူနေပါသည်…";
+  setStatus(elements.newsStatus, "နောက်ဆုံးသတင်းများကို ရယူနေပါသည်…");
+  try {
+    const payload = await fetchJson(`/api/news${forceRefresh ? "?force_refresh=true" : ""}`);
+    articles = Array.isArray(payload.articles) ? payload.articles.slice(0, 10) : [];
+    const notes = Array.isArray(payload.errors) ? payload.errors : [];
+    const updated = payload.fetched_at ? `နောက်ဆုံးအပ်ဒိတ် — ${formatDate(payload.fetched_at)}` : "";
+    const provider = payload.provider ? `ရင်းမြစ် — ${payload.provider}` : "";
+    setStatus(elements.newsStatus, [...notes, provider, updated].filter(Boolean).join(" · "), notes.length > 0);
+    renderNews();
+    updateCompletion();
+  } catch (error) {
+    articles = [];
+    renderNews();
+    setStatus(elements.newsStatus, `${error.message} နောက်မှ ပြန်စမ်းပါ။`, true);
+  } finally {
+    elements.refresh.disabled = false;
+    elements.refresh.textContent = "သတင်းအသစ် ရယူမည်";
+  }
+}
+
+function renderNews() {
+  elements.newsList.replaceChildren();
+  const readIds = new Set(state.readIds);
+  const readCount = articles.filter((article) => readIds.has(article.id)).length;
+  elements.progressCount.textContent = `${readCount} / ${articles.length}`;
+  elements.progressBar.style.width = articles.length ? `${(readCount / articles.length) * 100}%` : "0%";
+
+  const visible = articles.filter((article) => {
+    if (activeFilter === "read") return readIds.has(article.id);
+    if (activeFilter === "unread") return !readIds.has(article.id);
+    return true;
+  });
+  if (!visible.length) {
+    const message = articles.length ? "ဤစာရင်းတွင် သတင်းမရှိပါ။" : "ယခုအချိန်တွင် ပြရန်သတင်း မရှိပါ။";
+    elements.newsList.append(makeElement("li", "empty-state", message));
+    return;
+  }
+
+  visible.forEach((article) => {
+    const originalIndex = articles.findIndex((item) => item.id === article.id);
+    const isRead = readIds.has(article.id);
+    const card = makeElement("li", `news-card${isRead ? " is-read" : ""}`);
+    card.dataset.articleId = article.id;
+    card.append(makeElement("span", "news-number", String(originalIndex + 1).padStart(2, "0")));
+
+    const content = makeElement("article");
+    const meta = makeElement("div", "news-meta");
+    meta.append(makeElement("span", "news-category", article.category_label || "သတင်း"));
+    meta.append(makeElement("span", "", article.source || "သတင်းရင်းမြစ်"));
+    meta.append(makeElement("time", "", formatDate(article.published_at)));
+    content.append(meta);
+    content.append(makeElement("h3", "news-title", article.title || article.original_title));
+    const summary = article.summary && article.summary !== article.title
+      ? article.summary
+      : "အနှစ်ချုပ် မပါဝင်ပါ — အပြည့်အစုံဖတ်ရန် မူရင်းသတင်းလင့်ခ်ကို ဖွင့်ပါ။";
+    content.append(makeElement("p", "news-summary", summary));
+    if (article.translation_error) {
+      content.append(makeElement("p", "translation-note", `${article.translation_error} — မူရင်းခေါင်းစဉ်ကို ပြထားပါသည်။`));
+    }
+
+    const actions = makeElement("div", "news-actions");
+    const link = makeElement("a", "news-link", "မူရင်းသတင်း ဖတ်ရန်");
+    link.href = article.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.addEventListener("click", () => setRead(article.id, true));
+    const button = makeElement("button", "read-button", isRead ? "မဖတ်ရသေးအဖြစ် ပြန်ထားမည်" : "ဖတ်ပြီးကြောင်း မှတ်မည်");
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(isRead));
+    button.addEventListener("click", () => setRead(article.id, !isRead));
+    actions.append(link, button);
+    content.append(actions);
+    card.append(content);
+    elements.newsList.append(card);
+  });
+}
+
+function setRead(articleId, isRead) {
+  const readIds = new Set(state.readIds);
+  if (isRead) readIds.add(articleId);
+  else readIds.delete(articleId);
+  state.readIds = [...readIds];
+  saveState();
+  renderNews();
+  updateCompletion();
+}
+
+function updateCompletion() {
+  const today = taiwanNow().date;
+  const complete = articles.length > 0 && articles.every((article) => state.readIds.includes(article.id));
+  if (complete && !state.completedDates[today]) {
+    state.completedDates[today] = true;
+    saveState();
+  }
+  elements.reminderPanel.classList.toggle("completed", Boolean(state.completedDates[today]));
+  if (state.completedDates[today]) {
+    elements.reminderStatus.textContent = "ယနေ့ သတင်းဖတ်ရှုမှု ပြီးစီးပါပြီ။ မနက်ဖြန် မနက် ၈:၀၀ တွင် ပြန်သတိပေးပါမည်။";
+  }
+}
+
+async function loadWeather() {
+  setStatus(elements.weatherStatus, "မိုးလေဝသ ခန့်မှန်းချက် ရယူနေပါသည်…");
+  try {
+    const weather = await fetchJson("/api/weather");
+    setStatus(elements.weatherStatus, weather.notice || "", Boolean(weather.notice));
+    renderWeather(weather);
+  } catch (error) {
+    elements.currentWeather.replaceChildren();
+    elements.weatherForecast.replaceChildren();
+    setStatus(elements.weatherStatus, `${error.message} CWA တွင် တိုက်ရိုက်ကြည့်နိုင်ပါသည်။`, true);
+  }
+}
+
+function renderWeather(weather) {
+  elements.currentWeather.replaceChildren();
+  elements.weatherForecast.replaceChildren();
+  elements.weatherSource.textContent = `ခန့်မှန်းချက် — ${weather.source}`;
+  const current = weather.current;
+  const visual = makeElement("div", "current-weather-visual");
+  visual.append(createWeatherIcon(current.icon));
+  visual.append(makeElement("p", "current-temperature", `${Math.round(current.temperature)}°`));
+  elements.currentWeather.append(visual);
+  elements.currentWeather.append(makeElement("p", "current-condition", current.condition));
+  const details = makeElement("dl", "weather-details");
+  const values = [
+    ["ခံစားရအပူချိန်", `${current.apparent_temperature}${current.temperature_unit}`],
+    ["စိုထိုင်းဆ", `${current.humidity}${current.humidity_unit}`],
+    ["လေတိုက်နှုန်း", `${current.wind_speed} ${current.wind_unit}`],
+    ["အချိန်", formatDate(`${current.time}:00+08:00`)],
+  ];
+  values.forEach(([label, value]) => {
+    const wrapper = document.createElement("div");
+    wrapper.append(makeElement("dt", "", label), makeElement("dd", "", value));
+    details.append(wrapper);
+  });
+  elements.currentWeather.append(details);
+
+  weather.daily.slice(0, 7).forEach((day) => {
+    const row = makeElement("div", "forecast-row");
+    const date = new Date(`${day.date}T12:00:00+08:00`);
+    const dateLabel = new Intl.DateTimeFormat("my-MM", { timeZone: TIME_ZONE, weekday: "short", day: "numeric", month: "short" }).format(date);
+    row.append(makeElement("span", "forecast-date", dateLabel));
+    const condition = makeElement("span", "forecast-condition");
+    const conditionBody = makeElement("span", "forecast-condition-body");
+    conditionBody.append(createWeatherIcon(day.icon), makeElement("span", "", day.condition));
+    condition.append(conditionBody);
+    if (day.precipitation_probability !== null) {
+      condition.append(makeElement("span", "rain-chance", `မိုးဖွဲ ${day.precipitation_probability}%`));
+    }
+    row.append(condition);
+    row.append(makeElement("span", "forecast-temperature", `${Math.round(day.temperature_max)}° / ${Math.round(day.temperature_min)}°`));
+    elements.weatherForecast.append(row);
+  });
+}
+
+function updateReminder() {
+  const now = taiwanNow();
+  const complete = Boolean(state.completedDates[now.date]);
+  elements.reminderPanel.classList.toggle("completed", complete);
+  if (complete) {
+    updateCompletion();
+    return;
+  }
+  if (now.minutes >= REMINDER_MINUTES) {
+    elements.reminderStatus.textContent = "ယနေ့ ထိုင်ဝမ်သတင်းများကို ဖတ်ရန်အချိန်ရပါပြီ။ ဖတ်ပြီးတိုင်း မှတ်သားထားပါ။";
+    if (state.lastNotificationDate !== now.date) {
+      if ("Notification" in window && Notification.permission === "granted") {
+        new Notification("ထိုင်ဝမ် နေ့စဉ်သတင်း", {
+          body: `ယနေ့သတင်းများကို ဖတ်ရန်အချိန်ရပါပြီ။ နေ့စဉ်သတိပေးချိန် ${REMINDER_TIME}`,
+        });
+      }
+      state.lastNotificationDate = now.date;
+      saveState();
+    }
+  } else {
+    elements.reminderStatus.textContent = `နေ့စဉ် ${REMINDER_TIME} (Taiwan အချိန်) တွင် သတိပေးပါမည်။ Browser ပိတ်ထားပါက ပြန်ဖွင့်ချိန်တွင် သတိပေးပါမည်။`;
+  }
+}
+
+async function enableNotifications() {
+  if (!("Notification" in window)) {
+    elements.reminderStatus.textContent = "ဤBrowser တွင် Notification မရှိပါ။ Website ထဲက သတိပေးချက်ကိုသာ အသုံးပြုနိုင်ပါသည်။";
+    elements.notificationButton.disabled = true;
+    return;
+  }
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission === "granted") {
+      elements.notificationButton.textContent = "အသိပေးချက် ဖွင့်ပြီး";
+      elements.notificationButton.disabled = true;
+      updateReminder();
+    } else {
+      elements.reminderStatus.textContent = "Notification ခွင့်မပြုထားပါ။ Website ထဲတွင် နေ့စဉ်သတိပေးချက်ကိုတော့ ဆက်ပြပါမည်။";
+    }
+  } catch (_error) {
+    elements.reminderStatus.textContent = "Notification ဖွင့်၍မရပါ။ Website ထဲက သတိပေးချက်ကိုသာ အသုံးပြုပါ။";
+  }
+}
+
+function initialize() {
+  elements.date.textContent = new Intl.DateTimeFormat("my-MM", {
+    timeZone: TIME_ZONE,
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  }).format(new Date());
+  elements.refresh.addEventListener("click", () => loadNews(true));
+  elements.notificationButton.addEventListener("click", enableNotifications);
+  document.querySelectorAll(".filter-button").forEach((button) => {
+    button.addEventListener("click", () => {
+      activeFilter = button.dataset.filter;
+      document.querySelectorAll(".filter-button").forEach((item) => {
+        const selected = item === button;
+        item.classList.toggle("active", selected);
+        item.setAttribute("aria-pressed", String(selected));
+      });
+      renderNews();
+    });
+  });
+  if ("Notification" in window && Notification.permission === "granted") {
+    elements.notificationButton.textContent = "အသိပေးချက် ဖွင့်ပြီး";
+    elements.notificationButton.disabled = true;
+  }
+  updateReminder();
+  window.setInterval(updateReminder, 30000);
+  Promise.allSettled([loadNews(), loadWeather()]);
+}
+
+initialize();

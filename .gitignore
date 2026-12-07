@@ -1,0 +1,48 @@
+# Secrets & Runtime Environment
+.env
+.env.*
+!.env.example
+.workforce_runtime.json
+
+# CLI-Injected Runtime Contexts
+.opencode_context.md
+.qwen_context.md
+.agy_context.md
+.agent_runtime_context.md
+
+# In-root CLI state from older launcher versions (new state lives in workspaces/)
+claude/
+xdg/
+.claude-plugin/
+.cursor-plugin/
+.agents/
+.qoder/
+
+# Runtime Logs & Memory Stores
+logs/*.log
+logs/*.db
+logs/*.db-wal
+logs/*.db-shm
+logs/action_logs/*.jsonl
+logs/decision_logs/*.jsonl
+logs/trace_logs/*.jsonl
+logs/cost_logs/*.jsonl
+memory_store/short_term/*.json
+memory_store/long_term/*.json
+memory_store/long_term/*.lock
+workspaces/*
+!workspaces/.gitkeep
+
+# Taiwan Daily local translated-news database (created on first live fetch)
+instance/*.sqlite3
+instance/*.sqlite3-wal
+instance/*.sqlite3-shm
+
+# Python & Tooling Caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/

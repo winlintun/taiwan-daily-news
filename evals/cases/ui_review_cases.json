@@ -1,0 +1,15 @@
+[
+  {
+    "id": "ui_reject_transition_all_and_filler",
+    "suite": "ui_review",
+    "code": "<div style='transition: all 0.2s'>Seamless elevate experience</div>",
+    "expect_approved": false,
+    "expect_issue_keyword": "transition"
+  },
+  {
+    "id": "ui_approve_clean_reduced_motion",
+    "suite": "ui_review",
+    "code": "<style>.btn{transition:opacity 0.2s}@keyframes fade{from{opacity:0}}@media (prefers-reduced-motion: reduce){.btn{animation:none}}</style>",
+    "expect_approved": true
+  }
+]

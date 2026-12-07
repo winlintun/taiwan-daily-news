@@ -1,0 +1,44 @@
+# config/model_tiers.yaml — Runtime Dynamic Model Tier Configuration
+# Verify latest model IDs against official provider docs before production use.
+tier_1_orchestrators:
+  description: "Assistant AI & Manager AI — Complex reasoning, planning, refinement"
+  agents:
+    - "assistant_ai"
+    - "manager_ai"
+  models:
+    - provider: "anthropic"
+      model: "claude-sonnet-5-5"
+      api_key_env: "ANTHROPIC_API_KEY"
+      cost_per_1k_input_usd: 0.003
+      cost_per_1k_output_usd: 0.015
+    - provider: "gemini"
+      model: "gemini-4-hydrogen"
+      api_key_env: "GEMINI_API_KEY"
+      cost_per_1k_input_usd: 0.00125
+      cost_per_1k_output_usd: 0.01
+
+tier_2_staff_executors:
+  description: "Staff Agents — Focused single-purpose tasks, budget-optimized"
+  agents:
+    - "researcher"
+    - "coder"
+    - "reviewer"
+    - "writer_tutor"
+    - "devops"
+    - "security_auditor"
+  models:
+    - provider: "gemini"
+      model: "gemini-3.5-flash-lite"
+      api_key_env: "GEMINI_API_KEY"
+      cost_per_1k_input_usd: 0.0001
+      cost_per_1k_output_usd: 0.0004
+    - provider: "groq"
+      model: "llama-3.3-70b-versatile"
+      api_key_env: "GROQ_API_KEY"
+      cost_per_1k_input_usd: 0.00059
+      cost_per_1k_output_usd: 0.00079
+    - provider: "ollama"
+      model: "qwen2.5:7b"
+      base_url_env: "OLLAMA_BASE_URL"
+      cost_per_1k_input_usd: 0.0
+      cost_per_1k_output_usd: 0.0

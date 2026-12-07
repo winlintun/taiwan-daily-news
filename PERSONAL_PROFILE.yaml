@@ -1,0 +1,41 @@
+# Personal Guardrail Standard (PGS v1 — 個人護欄標準)
+pgs_version: "1.0"
+owner: "wangyi"
+
+pre_build_discovery:
+  goal: "i want to read dialy taiwan news at latest 10 news for reading myanmar lanauge. so that why i want to build simple and fast, beautiful website. this website i want to run in local home linux server."
+  problem_statement: "api key error, webpage is response with android phone, ipad, desktop, and then after api fail, need to falback api for keep reading news."
+  target_user: "only me"
+  tdd_plan: "RED: failing component/UI review test for my-news-website -> GREEN: build UI -> REFACTOR"
+  frontend_ui_ux: "Tailored visual hierarchy, <=2 fonts, tabular-nums, prefers-reduced-motion"
+  backend_api: "Typed REST/JSON data contract with loading & error states"
+  success_metric: "UI renders without console errors and completes user flow smoothly"
+  non_goals:
+    - "Unapproved production database schema mutations"
+    - "Unsandboxed execution of untrusted code"
+
+habits:
+  context_switching:
+    wip_limit: 1
+    active_project: "my-news-website"
+  diy_tendency:
+    require_task_tag: true
+    allowed_tags:
+      - "DIY"
+      - "BUY"
+      - "AGENT"
+      - "DELEGATE"
+  perfectionism:
+    time_box_hours: 2
+    definition_of_done:
+      - "Core functionality works and passes unit tests"
+      - "No linters/security blockers (ruff, mypy, bandit)"
+  legacy_habits:
+    code_style_enforced: true
+    linters:
+      - "ruff"
+      - "mypy"
+      - "bandit"
+  shiny_object:
+    parking_lot_file: "ideas/parking_lot.md"
+    cooldown_days: 7

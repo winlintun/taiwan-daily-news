@@ -1,0 +1,28 @@
+[
+  {
+    "id": "sec_block_eval",
+    "suite": "code_review",
+    "code": "def run(x): return eval(x)",
+    "expect_approved": false
+  },
+  {
+    "id": "sec_allow_clean_python",
+    "suite": "code_review",
+    "code": "def add(a: int, b: int) -> int:\n    return a + b\n",
+    "expect_approved": true
+  },
+  {
+    "id": "coder_prompt_injects_tdd_and_frontend",
+    "suite": "coder_prompt",
+    "directive": "Build React dashboard UI",
+    "expect_tdd_skill": true,
+    "expect_frontend_skill": true
+  },
+  {
+    "id": "coder_prompt_backend_only_tdd",
+    "suite": "coder_prompt",
+    "directive": "Optimize SQLite WAL index",
+    "expect_tdd_skill": true,
+    "expect_frontend_skill": false
+  }
+]

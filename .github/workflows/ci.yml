@@ -1,0 +1,21 @@
+name: Personal AI Workforce CI
+on: [push, pull_request]
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt ruff mypy bandit
+      - run: ruff check .
+      - run: mypy agents/ api/ harness/ llm/ tools/ launcher.py demo.py main.py guardrail_gate.py mcp_server.py
+      # Skips are intentional: argv-list subprocesses stay inside guarded roots, URL
+      # opens target fixed provider endpoints, and SQL uses constant text + bindings.
+      - run: >-
+          bandit -r agents/ api/ harness/ llm/ tools/ launcher.py guardrail_gate.py mcp_server.py
+          -s B108,B110,B310,B404,B603,B607,B608
+      - run: python3 -m unittest discover -s tests -v
+      - run: python3 evals/run.py --min-score 0.90
+      - run: bash tests/integration/docker_sandbox_test.sh

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="my">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="ထိုင်ဝမ်နောက်ဆုံးသတင်း ၁၀ ပုဒ်နှင့် တိုင်ချုံမြို့北區 မိုးလေဝသ ခန့်မှန်းချက်">
+  <title>ထိုင်ဝမ် နေ့စဉ်သတင်း</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div>
+        <p class="context-line">TAIWAN DAILY BRIEFING</p>
+        <h1>ထိုင်ဝမ် နေ့စဉ်သတင်း</h1>
+        <p id="taiwan-date" class="muted">Taiwan အချိန်ဖြင့် နေ့စဉ်အကြောင်းအရာ</p>
+      </div>
+      <button id="refresh-button" class="secondary-button" type="button">သတင်းအသစ် ရယူမည်</button>
+    </header>
+
+    <section class="reminder-panel" aria-labelledby="reminder-title">
+      <div>
+        <h2 id="reminder-title">နေ့စဉ် မနက် ၈:၀၀ ဖတ်ရှုရန် သတိပေးချက်</h2>
+        <p id="reminder-status" class="muted">ဖတ်ပြီးမှုကို ဤ Browser ထဲတွင် သိမ်းဆည်းပါမည်။</p>
+      </div>
+      <button id="notification-button" class="primary-button" type="button">အသိပေးချက် ဖွင့်မည်</button>
+    </section>
+
+    <main class="dashboard">
+      <section class="news-workspace" aria-labelledby="news-title">
+        <div class="section-heading">
+          <div>
+            <p class="context-line">နောက်ဆုံးရောက်ရှိချိန်အစဉ်လိုက်</p>
+            <h2 id="news-title">ယနေ့ဖတ်ရန် သတင်း ၁၀ ပုဒ်</h2>
+          </div>
+          <div class="reading-progress" aria-live="polite">
+            <strong id="progress-count" class="metric">0 / 0</strong>
+            <span>ဖတ်ပြီး</span>
+          </div>
+        </div>
+        <div class="progress-track" aria-hidden="true"><span id="progress-bar"></span></div>
+        <div class="news-toolbar" role="group" aria-label="သတင်းစစ်ထုတ်ရန်">
+          <button class="filter-button active" data-filter="all" type="button" aria-pressed="true">အားလုံး</button>
+          <button class="filter-button" data-filter="unread" type="button" aria-pressed="false">မဖတ်ရသေး</button>
+          <button class="filter-button" data-filter="read" type="button" aria-pressed="false">ဖတ်ပြီး</button>
+        </div>
+        <p id="news-status" class="status-message" role="status">နောက်ဆုံးသတင်းများကို ရယူနေပါသည်…</p>
+        <ol id="news-list" class="news-list"></ol>
+      </section>
+
+      <aside class="weather-panel" aria-labelledby="weather-title">
+        <div class="section-heading weather-heading">
+          <div>
+            <p class="context-line">သင့်နေထိုင်ရာဒေသ</p>
+            <h2 id="weather-title">臺中市北區</h2>
+          </div>
+        </div>
+        <p id="weather-status" class="status-message" role="status">မိုးလေဝသ ခန့်မှန်းချက် ရယူနေပါသည်…</p>
+        <div id="current-weather" class="current-weather"></div>
+        <h3 class="forecast-title">နောက် ၇ ရက် ခန့်မှန်းချက်</h3>
+        <div id="weather-forecast" class="weather-forecast"></div>
+        <div class="weather-links">
+          <a href="https://www.cwa.gov.tw/V8/C/W/County/County.html?CID=66" target="_blank" rel="noopener noreferrer">တရုတ်ဗဟိုမိုးလေဝသဌာန CWA ကို ကြည့်ရန်</a>
+          <span id="weather-source">ခန့်မှန်းချက် ရယူနေပါသည်…</span>
+        </div>
+      </aside>
+    </main>
+
+    <footer>
+      <p><strong>နောက်အဆင့်:</strong> ကျောင်း website ကြေငြာချက်များကို နောက်မှ ထည့်သွင်းပါမည်။</p>
+      <p>သတင်းခေါင်းစဉ်များကို အလိုအလျောက်ဘာသာပြန်ပါသည်။ အဓိကအချက်အလက်များကို မူရင်းသတင်းရင်းမြစ်တွင် ပြန်စစ်ပါ။</p>
+    </footer>
+  </div>
+</body>
+</html>
