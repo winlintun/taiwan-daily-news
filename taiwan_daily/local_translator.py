@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LLAMA_ENDPOINT = "http://127.0.0.1:9931/v1/chat/completions"
 DEFAULT_LLAMA_MODEL = "Hy-MT3-1.8B"
+AUTO_TRANSLATE_LLAMA_MODEL = "Hy-MT3-1.8B-Q8_0.gguf"
 
 _TRADITIONAL_HINT_RE = re.compile(
     r"[體國臺臺灣灣學發會點時後這與為將說關機嚴壓廣網權護該個們來對開經產]"
@@ -229,6 +230,48 @@ class LocalLlamaTranslator:
         self._model_checked = False
         self._lock = asyncio.Lock()
 
+    @staticmethod
+    def _extract_model_names(data: Any) -> list[str]:
+        if not isinstance(data, dict):
+            return []
+        items = data.get("data") or data.get("models") or []
+        if not isinstance(items, list):
+            return []
+        names: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_id = str(
+                item.get("id") or item.get("model") or item.get("name") or ""
+            ).strip()
+            if raw_id:
+                model_name = re.split(r"[\\/]", raw_id)[-1].strip()
+                if model_name:
+                    names.append(model_name)
+        return names
+
+    async def is_model_running(
+        self, expected_model: str = AUTO_TRANSLATE_LLAMA_MODEL
+    ) -> bool:
+        """Return True only if llama-server is reachable and serving expected_model."""
+
+        target = expected_model.strip().lower()
+        if not target:
+            return False
+        models_url = _replace_endpoint_suffix(self.endpoint, "/v1/models")
+        try:
+            response = await self.client.get(models_url)
+            response.raise_for_status()
+            names = self._extract_model_names(response.json())
+            for name in names:
+                if name.lower() == target:
+                    self.active_model = name
+                    self._model_checked = True
+                    return True
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError, KeyError, IndexError):
+            logger.debug("Local llama-server %s is not running", expected_model)
+        return False
+
     async def _detect_model(self) -> str:
         if self._model_checked:
             return self.active_model
@@ -237,20 +280,9 @@ class LocalLlamaTranslator:
         try:
             response = await self.client.get(models_url)
             response.raise_for_status()
-            data = response.json()
-            raw_id = ""
-            if isinstance(data, dict):
-                items = data.get("data") or data.get("models") or []
-                if isinstance(items, list) and items and isinstance(items[0], dict):
-                    raw_id = str(
-                        items[0].get("id")
-                        or items[0].get("model")
-                        or items[0].get("name")
-                        or ""
-                    )
-            model_name = re.split(r"[\\/]", raw_id)[-1].strip() if raw_id else ""
-            if model_name:
-                self.active_model = model_name
+            names = self._extract_model_names(response.json())
+            if names:
+                self.active_model = names[0]
         except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError, KeyError, IndexError):
             logger.debug("Could not auto-detect llama-server model; using %s", self.default_model)
         return self.active_model

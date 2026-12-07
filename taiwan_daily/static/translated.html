@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="my">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Database ထဲတွင် သိမ်းဆည်းထားသော နောက်ဆုံး ဘာသာပြန်ပြီး ထိုင်ဝမ်သတင်း ၂၀ ပုဒ်">
+  <title>ဘာသာပြန်ပြီးသတင်းများ — ထိုင်ဝမ် နေ့စဉ်သတင်း</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/translated.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div>
+        <p class="context-line">SAVED TRANSLATIONS ARCHIVE</p>
+        <h1>ဘာသာပြန်ပြီးသတင်းများ</h1>
+        <p class="muted">Database ထဲတွင် သိမ်းဆည်းထားသော နောက်ဆုံးသတင်း ၂၀ ပုဒ်ကို အချိန်မရွေး ပြန်ဖတ်နိုင်ပါသည်။</p>
+      </div>
+      <div class="topbar-actions">
+        <a class="secondary-button nav-link" href="/">ယနေ့သတင်းများ</a>
+        <button id="reload-translated-button" class="secondary-button" type="button">ပြန်လည်စစ်ဆေးမည်</button>
+      </div>
+    </header>
+
+    <main class="archive-main">
+      <section class="news-workspace" aria-labelledby="archive-title">
+        <div class="section-heading">
+          <div>
+            <p class="context-line">နောက်ဆုံးသိမ်းဆည်းထားမှု အစဉ်လိုက်</p>
+            <h2 id="archive-title">နောက်ဆုံး ဘာသာပြန်ပြီးသတင်း ၂၀ ပုဒ်</h2>
+          </div>
+          <div class="reading-progress" aria-live="polite">
+            <strong id="post-count" class="metric">0</strong>
+            <span>ပုဒ်</span>
+          </div>
+        </div>
+
+        <div class="archive-toolbar">
+          <input
+            id="search-input"
+            class="search-input"
+            type="search"
+            placeholder="ခေါင်းစဉ် သို့မဟုတ် အကြောင်းအရာ ရှာဖွေရန်..."
+            aria-label="ဘာသာပြန်ပြီးသတင်း ရှာဖွေရန်"
+          >
+        </div>
+
+        <p id="archive-status" class="status-message" role="status">သိမ်းဆည်းထားသော သတင်းများကို ဖတ်ယူနေပါသည်…</p>
+        <ol id="translated-list" class="news-list"></ol>
+      </section>
+    </main>
+
+    <footer>
+      <p>SQLite Database ထဲတွင် သိမ်းဆည်းထားပြီးသား သတင်းများကို Read-only အနေဖြင့် ပြန်လည်ဖော်ပြပေးထားပါသည်။</p>
+      <p><a href="/">ပင်မစာမျက်နှာသို့ ပြန်သွားရန်</a></p>
+    </footer>
+  </div>
+</body>
+</html>

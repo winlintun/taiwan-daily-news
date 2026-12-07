@@ -21,33 +21,33 @@ logger = logging.getLogger(__name__)
 
 
 def weather_label(code: int) -> str:
-    """Translate WMO weather codes into concise Burmese labels."""
+    """Translate WMO weather codes into natural, readable Burmese labels."""
 
     if code == 0:
-        return "ကောင်းကင်သန်"
+        return "ကောင်းကင်ကြည်လင်"
     if code == 1:
-        return "အဓိက ကောင်းကင်သန်"
+        return "အများအားဖြင့် ကြည်လင်"
     if code == 2:
         return "တိမ်အနည်းငယ်"
     if code == 3:
-        return "တိမ်ထူ"
+        return "တိမ်ထူထပ်"
     if code in (45, 48):
-        return "မြူမှုန်"
+        return "မြူဆိုင်း"
     if 51 <= code <= 57:
-        return "ရေဖျန်းသန်"
+        return "မိုးဖွဲဖွဲ ရွာ"
     if 61 <= code <= 67:
         return "မိုးရွာ"
     if 71 <= code <= 77:
         return "နှင်းကျ"
     if 80 <= code <= 82:
-        return "မိုးအချိန်အခါ ရွာ"
+        return "မိုးတစ်ခါတစ်ရံ ရွာ"
     if code in (85, 86):
-        return "နှင်းအချိန်အခါ ကျ"
+        return "နှင်းတစ်ခါတစ်ရံ ကျ"
     if code == 95:
-        return "လျှပ်စီးမိုးသဲလဲ့"
+        return "မိုးကြိုးမုန်တိုင်း"
     if code in (96, 99):
-        return "လျှပ်စီးမိုးသဲလဲ့နှင့် မိုးသီး"
-    return "ရာသီဥတု အချက်အလက်မသိ"
+        return "မိုးကြိုးမုန်တိုင်းနှင့် မိုးသီးကြွေ"
+    return "ရာသီဥတု အချက်အလက် မသိရပါ"
 
 
 def weather_icon(code: int) -> str:

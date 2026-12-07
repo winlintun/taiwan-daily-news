@@ -4,13 +4,15 @@ A personal, Burmese-language daily reading website for Taiwan news and weather i
 
 ## Features
 
-- Ten newest deduplicated stories from seven Taiwan news queries: technology, media, government, music, AI, cybersecurity, and students. WorldNewsAPI is primary and Google News RSS is the backup.
+- Ten newest deduplicated stories from seven Taiwan news queries: technology, media, government, music, AI, cybersecurity, and students. WorldNewsAPI is primary with sequential pacing, HTTP `429` retry, early stop on `401`/`402`/`403`, and automatic per-category Google News RSS fallback so no topic is dropped.
 - Traditional Chinese headlines, summaries, and full source pages translated into Burmese:
-  - **Primary:** Local `llama-server` (`LocalLlamaTranslator`, ported from `winlintun/my-news-reader`) at `http://127.0.0.1:9931/v1/chat/completions` with `/v1/models` auto-detection and prompt profiles for `Hy-MT3`, `MiLMMT-46-4B`, `Index-Translate-2B`, `TranslateGemma`, `Qwen3`, and generic GGUF models.
+  - **Primary (Auto-Translate):** Local `llama-server` (`LocalLlamaTranslator`, ported from `winlintun/my-news-reader`) at `http://127.0.0.1:9931/v1/chat/completions` with `/v1/models` health detection. When **`Hy-MT3-1.8B-Q8_0.gguf`** is running, all fetched posts are automatically translated (both title/summary and full source pages in the background) and saved to SQLite (`INSERT OR IGNORE`). When not running, `LocalLlamaTranslator` is skipped immediately and the default fallback chain is used.
   - **Fallback 1:** `gemini-3.1-flash-lite` through the Gemini API.
   - **Fallback 2:** MyMemory.
   - If all providers fail, the original headline is shown with an honest translation warning.
 - **Full Source Page Translation (`POST /api/news/translate-page`):** Extracts clean article paragraphs from the source news page (ignoring scripts, nav, and footer; rejecting private/local SSRF targets), translates them into Burmese, and displays them in a responsive inline reader for Android phone, iPad, and Desktop.
+- **Saved Translations Archive Page (`/translated` & `GET /api/news/translated?limit=20`):** Dedicated responsive re-read page linked from the main topbar displaying the latest 20 translated posts stored in SQLite (read-only), with search filtering, expandable full Burmese article reader, and original Chinese toggle.
+- **Health Checks:** Both `GET /health` and `GET /api/health` return `200 OK` (`{"status": "ok"}`).
 - Read/unread progress stored only in the current browser with `localStorage`.
 - Daily reminder at **08:00 Asia/Taipei**. Browser notifications work while the site is open; a missed reminder appears when the user returns.
 - Current weather and a seven-day forecast from WeatherAPI.com with Open-Meteo backup, plus an official CWA link.
@@ -40,6 +42,7 @@ Optional local `llama-server` and Gemini model overrides:
 ```dotenv
 TAIWAN_DAILY_LLAMA_ENDPOINT=http://127.0.0.1:9931/v1/chat/completions
 TAIWAN_DAILY_LLAMA_MODEL=Hy-MT3-1.8B
+TAIWAN_DAILY_AUTO_TRANSLATE_MODEL=Hy-MT3-1.8B-Q8_0.gguf
 TAIWAN_DAILY_GEMINI_MODEL=gemini-3.1-flash-lite
 ```
 
@@ -58,16 +61,16 @@ The Gemini key is sent only in the `x-goog-api-key` request header, and the Worl
 .venv/bin/python -m uvicorn taiwan_daily.app:app --host 0.0.0.0 --port 8000
 ```
 
-Open **http://127.0.0.1:8000** (or `http://<linux-server-lan-ip>:8000`) in a browser. Browser notification permission requires localhost or HTTPS.
+Open **http://127.0.0.1:8000** (or `http://<linux-server-lan-ip>:8000`) in a browser, and visit **/translated** to re-read the latest 20 saved translated posts. Keep the website on port `8000` and `llama-server` on port `9931` so ports do not conflict. Browser notification permission requires localhost or HTTPS.
 
 ## Test and quality checks
 
 ```bash
-.venv/bin/python -m pytest tests/test_taiwan_daily.py -q
-.venv/bin/python -m ruff check taiwan_daily tests/test_taiwan_daily.py
-.venv/bin/python -m mypy taiwan_daily
-.venv/bin/python -m bandit -q -r taiwan_daily
-node --check taiwan_daily/static/app.js
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/ruff check taiwan_daily tests/test_taiwan_daily.py tests/test_taiwan_daily_storage.py
+.venv/bin/mypy taiwan_daily
+.venv/bin/bandit -q -r taiwan_daily
+node --check taiwan_daily/static/app.js && node --check taiwan_daily/static/translated.js
 ```
 
 External HTTP responses are mocked in unit tests. Live API checks are performed separately so tests never need the real API key.

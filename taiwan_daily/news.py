@@ -25,6 +25,7 @@ import httpx
 
 from harness.env_loader import load_dotenv_file
 from taiwan_daily.local_translator import (
+    AUTO_TRANSLATE_LLAMA_MODEL,
     DEFAULT_LLAMA_ENDPOINT,
     DEFAULT_LLAMA_MODEL,
     LocalLlamaTranslator,
@@ -524,20 +525,29 @@ class NewsService:
         self.cache_seconds = cache_seconds
         self.llama_endpoint = os.getenv("TAIWAN_DAILY_LLAMA_ENDPOINT", DEFAULT_LLAMA_ENDPOINT)
         self.llama_model = os.getenv("TAIWAN_DAILY_LLAMA_MODEL", DEFAULT_LLAMA_MODEL)
+        self.auto_translate_model = os.getenv(
+            "TAIWAN_DAILY_AUTO_TRANSLATE_MODEL", AUTO_TRANSLATE_LLAMA_MODEL
+        )
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "")
         self.gemini_model = os.getenv("TAIWAN_DAILY_GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
         self.world_news_api_key = os.getenv("WORLD_NEWS_API_KEY", "")
+        self.world_news_retry_delay_seconds = 1.1
         self.storage = storage or SQLiteStorage(
             Path(__file__).resolve().parents[1] / "instance" / "taiwan_daily.sqlite3"
         )
         self._cached: dict[str, Any] | None = None
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
+        self._auto_translate_task: asyncio.Task[int] | None = None
 
     def _build_translator(
-        self, client: httpx.AsyncClient
+        self,
+        client: httpx.AsyncClient,
+        *,
+        include_local: bool = True,
+        local_llama: LocalLlamaTranslator | None = None,
     ) -> tuple[FallbackTranslator, LocalLlamaTranslator]:
-        local_llama = LocalLlamaTranslator(
+        active_llama = local_llama or LocalLlamaTranslator(
             client,
             endpoint=self.llama_endpoint,
             model=self.llama_model,
@@ -547,7 +557,10 @@ class NewsService:
             api_key=self.gemini_api_key,
             model=self.gemini_model,
         )
-        return FallbackTranslator([local_llama, gemini, MyMemoryTranslator(client)]), local_llama
+        providers: list[Callable[[str], Awaitable[str]]] = [gemini, MyMemoryTranslator(client)]
+        if include_local:
+            providers.insert(0, active_llama)
+        return FallbackTranslator(providers), active_llama
 
     async def get_news(self, force_refresh: bool = False) -> dict[str, Any]:
         if not force_refresh and self._cached and time.monotonic() < self._expires_at:
@@ -576,11 +589,13 @@ class NewsService:
             self._expires_at = time.monotonic() + self.cache_seconds
             return result
 
-    async def _fetch_world_news(self, client: httpx.AsyncClient) -> list[Article]:
+    async def _fetch_world_news_with_failures(
+        self, client: httpx.AsyncClient
+    ) -> tuple[list[Article], list[str]]:
         if not self.world_news_api_key:
             raise OSError("Missing WORLD_NEWS_API_KEY")
 
-        async def fetch_category(category: str, spec: CategorySpec) -> list[Article]:
+        async def request_category(category: str, spec: CategorySpec) -> list[Article]:
             response = await client.get(
                 WORLD_NEWS_URL,
                 params={
@@ -596,23 +611,85 @@ class NewsService:
             response.raise_for_status()
             return parse_world_news(response.json(), category)
 
-        results = await asyncio.gather(
-            *(fetch_category(category, spec) for category, spec in CATEGORY_QUERIES.items()),
-            return_exceptions=True,
-        )
         articles: list[Article] = []
-        for category, result in zip(CATEGORY_QUERIES, results, strict=True):
-            if isinstance(result, BaseException):
-                logger.warning("WorldNewsAPI category %s failed: %s", category, type(result).__name__)
-            else:
-                articles.extend(result)
+        failed_categories: list[str] = []
+        category_items = list(CATEGORY_QUERIES.items())
+        for index, (category, spec) in enumerate(category_items):
+            try:
+                articles.extend(await request_category(category, spec))
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status in (401, 402, 403):
+                    logger.warning(
+                        "WorldNewsAPI category %s failed: HTTP %s (stopping early)",
+                        category,
+                        status,
+                    )
+                    failed_categories.extend(cat for cat, _ in category_items[index:])
+                    break
+                if status == 429:
+                    if self.world_news_retry_delay_seconds > 0:
+                        await asyncio.sleep(self.world_news_retry_delay_seconds)
+                    try:
+                        articles.extend(await request_category(category, spec))
+                        continue
+                    except (
+                        httpx.HTTPError,
+                        OSError,
+                        TimeoutError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        IndexError,
+                    ) as retry_exc:
+                        retry_status = (
+                            f"HTTP {retry_exc.response.status_code}"
+                            if isinstance(retry_exc, httpx.HTTPStatusError)
+                            else type(retry_exc).__name__
+                        )
+                        logger.warning(
+                            "WorldNewsAPI category %s failed after retry: %s",
+                            category,
+                            retry_status,
+                        )
+                        failed_categories.append(category)
+                        continue
+                logger.warning("WorldNewsAPI category %s failed: HTTP %s", category, status)
+                failed_categories.append(category)
+            except (
+                httpx.HTTPError,
+                OSError,
+                TimeoutError,
+                ValueError,
+                TypeError,
+                KeyError,
+                IndexError,
+            ) as exc:
+                logger.warning(
+                    "WorldNewsAPI category %s failed: %s", category, type(exc).__name__
+                )
+                failed_categories.append(category)
+        return articles, failed_categories
+
+    async def _fetch_world_news(self, client: httpx.AsyncClient) -> list[Article]:
+        articles, _failed = await self._fetch_world_news_with_failures(client)
         if not articles:
             raise ValueError("WorldNewsAPI returned no usable articles")
         return articles
 
     async def _fetch_google_news(
-        self, client: httpx.AsyncClient
+        self,
+        client: httpx.AsyncClient,
+        categories: list[str] | None = None,
     ) -> tuple[list[Article], list[str]]:
+        target_specs = (
+            [(cat, CATEGORY_QUERIES[cat]) for cat in categories if cat in CATEGORY_QUERIES]
+            if categories is not None
+            else list(CATEGORY_QUERIES.items())
+        )
+        if not target_specs:
+            return [], []
+
         async def fetch_category(category: str, spec: CategorySpec) -> list[Article]:
             response = await client.get(
                 GOOGLE_NEWS_URL,
@@ -622,12 +699,12 @@ class NewsService:
             return parse_rss(response.text, category)
 
         results = await asyncio.gather(
-            *(fetch_category(category, spec) for category, spec in CATEGORY_QUERIES.items()),
+            *(fetch_category(category, spec) for category, spec in target_specs),
             return_exceptions=True,
         )
         articles: list[Article] = []
         errors: list[str] = []
-        for (category, spec), result in zip(CATEGORY_QUERIES.items(), results, strict=True):
+        for (category, spec), result in zip(target_specs, results, strict=True):
             if isinstance(result, BaseException):
                 logger.warning("News category %s failed: %s", category, type(result).__name__)
                 errors.append(f"{spec.label} သတင်းယူ၍မရပါ။")
@@ -641,13 +718,39 @@ class NewsService:
         errors: list[str] = []
         if self.world_news_api_key:
             try:
-                articles = await self._fetch_world_news(client)
-                return articles, errors, "WorldNewsAPI"
+                articles, failed_categories = await self._fetch_world_news_with_failures(client)
+                if articles and not failed_categories:
+                    return articles, errors, "WorldNewsAPI"
+                if articles and failed_categories:
+                    rss_articles, rss_errors = await self._fetch_google_news(
+                        client, categories=failed_categories
+                    )
+                    return (
+                        [*articles, *rss_articles],
+                        [*errors, *rss_errors],
+                        "WorldNewsAPI + Google News RSS",
+                    )
+                raise ValueError("WorldNewsAPI returned no usable articles")
             except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError, IndexError) as exc:
                 logger.warning("WorldNewsAPI failed, using RSS: %s", type(exc).__name__)
                 errors.append("WorldNewsAPI ချိတ်ဆက်မှု မရသဖြင့် Google News RSS ကို သုံးထားပါသည်။")
         articles, rss_errors = await self._fetch_google_news(client)
         return articles, [*errors, *rss_errors], "Google News RSS"
+
+    def get_translated_posts(self, limit: int = 20) -> dict[str, Any]:
+        """Return latest saved translated posts from SQLite without mutating stored rows."""
+
+        safe_limit = max(1, min(int(limit), 100))
+        try:
+            posts = self.storage.list_translated_posts(limit=safe_limit, language="my")
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("Saved translated posts read failed: %s", type(exc).__name__)
+            posts = []
+        return {
+            "posts": posts,
+            "total": len(posts),
+            "limit": safe_limit,
+        }
 
     async def translate_source_page(
         self,
@@ -735,34 +838,124 @@ class NewsService:
         async with httpx.AsyncClient(timeout=timeout, headers=headers) as owned_client:
             return await run_with_client(owned_client)
 
-    async def _fetch(self) -> dict[str, Any]:
-        timeout = httpx.Timeout(30.0, connect=8.0)
-        headers = {"User-Agent": "TaiwanDailyReading/1.0 (personal news reader)"}
-        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
-            articles, errors, provider = await self._fetch_articles(client)
-            selected = select_latest_articles(articles, limit=10)
-            translator, _local_llama = self._build_translator(client)
-            storage_stats = await translate_with_storage(
-                selected, translator, self.storage, provider
-            )
+    async def auto_translate_posts(
+        self,
+        articles: list[Article],
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> int:
+        """Auto-translate all unsaved source pages using local llama-server and save to DB."""
+
+        if not articles:
+            return 0
         try:
             saved_pages = self.storage.has_translated_pages(
-                [_normal_url(article.url) for article in selected], "my"
+                [_normal_url(article.url) for article in articles], "my"
             )
         except (sqlite3.Error, OSError):
             saved_pages = set()
-        return {
-            "articles": [
-                {
-                    **article.to_dict(),
-                    "has_saved_page": _normal_url(article.url) in saved_pages,
-                }
-                for article in selected
-            ],
-            "fetched_at": datetime.now(UTC).isoformat(),
-            "errors": errors,
-            "provider": provider,
-            "storage": {"backend": self.storage.backend_name, **storage_stats},
-            "total": len(selected),
-            "stale": False,
-        }
+        pending = [article for article in articles if _normal_url(article.url) not in saved_pages]
+        if not pending:
+            return 0
+
+        async def run_with_client(active_client: httpx.AsyncClient) -> int:
+            translated_count = 0
+            for article in pending:
+                try:
+                    result = await self.translate_source_page(
+                        article.url,
+                        title=article.original_title,
+                        client=active_client,
+                    )
+                    if not result.get("cached"):
+                        translated_count += 1
+                    if self._cached:
+                        canonical = _normal_url(article.url)
+                        for cached_article in self._cached.get("articles", []):
+                            if _normal_url(str(cached_article.get("url", ""))) == canonical:
+                                cached_article["has_saved_page"] = True
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    TimeoutError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    IndexError,
+                ) as exc:
+                    logger.warning(
+                        "Auto-translate skipped post %s: %s", article.id, type(exc).__name__
+                    )
+            return translated_count
+
+        if client is not None:
+            return await run_with_client(client)
+        timeout = httpx.Timeout(45.0, connect=10.0)
+        headers = {"User-Agent": "TaiwanDailyReading/1.0 (personal news reader)"}
+        async with httpx.AsyncClient(timeout=timeout, headers=headers) as owned_client:
+            return await run_with_client(owned_client)
+
+    def _schedule_auto_translate(
+        self,
+        articles: list[Article],
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        if self._auto_translate_task is not None and not self._auto_translate_task.done():
+            return
+        self._auto_translate_task = asyncio.create_task(
+            self.auto_translate_posts(list(articles), client=client)
+        )
+
+    async def _fetch(self, *, client: httpx.AsyncClient | None = None) -> dict[str, Any]:
+        async def run_with_client(active_client: httpx.AsyncClient) -> dict[str, Any]:
+            articles, errors, provider = await self._fetch_articles(active_client)
+            selected = select_latest_articles(articles, limit=10)
+            local_llama = LocalLlamaTranslator(
+                active_client,
+                endpoint=self.llama_endpoint,
+                model=self.llama_model,
+            )
+            hy_mt3_running = await local_llama.is_model_running(self.auto_translate_model)
+            translator, _active_llama = self._build_translator(
+                active_client,
+                include_local=hy_mt3_running,
+                local_llama=local_llama,
+            )
+            storage_stats = await translate_with_storage(
+                selected, translator, self.storage, provider
+            )
+            if hy_mt3_running:
+                self._schedule_auto_translate(selected, client=client)
+            try:
+                saved_pages = self.storage.has_translated_pages(
+                    [_normal_url(article.url) for article in selected], "my"
+                )
+            except (sqlite3.Error, OSError):
+                saved_pages = set()
+            return {
+                "articles": [
+                    {
+                        **article.to_dict(),
+                        "has_saved_page": _normal_url(article.url) in saved_pages,
+                    }
+                    for article in selected
+                ],
+                "fetched_at": datetime.now(UTC).isoformat(),
+                "errors": errors,
+                "provider": provider,
+                "storage": {"backend": self.storage.backend_name, **storage_stats},
+                "auto_translate": {
+                    "active": hy_mt3_running,
+                    "model": local_llama.active_model if hy_mt3_running else None,
+                },
+                "total": len(selected),
+                "stale": False,
+            }
+
+        if client is not None:
+            return await run_with_client(client)
+        timeout = httpx.Timeout(30.0, connect=8.0)
+        headers = {"User-Agent": "TaiwanDailyReading/1.0 (personal news reader)"}
+        async with httpx.AsyncClient(timeout=timeout, headers=headers) as owned_client:
+            return await run_with_client(owned_client)

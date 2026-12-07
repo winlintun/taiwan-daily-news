@@ -34,6 +34,10 @@ def create_app(news_service: Any | None = None, weather_service: Any | None = No
     async def dashboard() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/translated", include_in_schema=False)
+    async def translated_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "translated.html")
+
     @app.get("/api/news", response_model=None)
     async def news(force_refresh: bool = False) -> dict[str, Any] | JSONResponse:
         try:
@@ -47,6 +51,22 @@ def create_app(news_service: Any | None = None, weather_service: Any | None = No
                     "fetched_at": datetime.now(UTC).isoformat(),
                     "errors": ["သတင်းဝန်ဆောင်မှု ခဏမရနိုင်ပါ။ နောက်မှ ပြန်စမ်းပါ။"],
                     "total": 0,
+                },
+            )
+
+    @app.get("/api/news/translated", response_model=None)
+    async def translated_news(limit: int = 20) -> dict[str, Any] | JSONResponse:
+        try:
+            return app.state.news_service.get_translated_posts(limit=limit)
+        except Exception:
+            logger.exception("Unexpected translated archive endpoint failure")
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "posts": [],
+                    "total": 0,
+                    "limit": max(1, min(int(limit), 100)),
+                    "detail": "ဘာသာပြန်ပြီးသတင်းများကို ယခုအချိန်တွင် ဖတ်၍မရသေးပါ။",
                 },
             )
 
@@ -76,6 +96,7 @@ def create_app(news_service: Any | None = None, weather_service: Any | None = No
                 content={"detail": "မိုးလေဝသ အချက်အလက် ယခုအချိန်တွင် မရနိုင်ပါ။"},
             )
 
+    @app.get("/health")
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}

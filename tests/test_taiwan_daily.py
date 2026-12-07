@@ -181,6 +181,34 @@ class FakeNewsService:
             "translator_model": "Hy-MT3-1.8B",
         }
 
+    def get_translated_posts(self, limit: int = 20) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 100))
+        return {
+            "posts": [
+                {
+                    "url": "https://news.example.com.tw/saved/1",
+                    "article_id": "saved-1",
+                    "original_title": "台灣科技新聞",
+                    "title": "ထိုင်ဝမ် နည်းပညာသတင်း",
+                    "original_summary": "摘要",
+                    "summary": "ထိုင်ဝမ် နည်းပညာ အကျဉ်းချုပ်",
+                    "source": "中央社",
+                    "category": "technology",
+                    "published_at": "2026-12-07T08:00:00+00:00",
+                    "provider": "Google News RSS",
+                    "fetched_at": "2026-12-07T08:05:00+00:00",
+                    "has_full_page": True,
+                    "translated_content": "ပထမပိုဒ်\n\nဒုတိယပိုဒ်",
+                    "original_content": "第一段\n\n第二段",
+                    "paragraphs": ["ပထမပိုဒ်", "ဒုတိယပိုဒ်"],
+                    "translator_model": "Hy-MT3-1.8B-Q8_0.gguf",
+                    "translated_at": "2026-12-07T08:06:00+00:00",
+                }
+            ],
+            "total": 1,
+            "limit": safe_limit,
+        }
+
 
 class FakeWeatherService:
     async def get_weather(self) -> dict[str, Any]:
@@ -242,6 +270,66 @@ class TaiwanDailyParsingTests(unittest.TestCase):
             self.assertNotIn("api-key", request.url.params)
             self.assertEqual(request.url.params["source-country"], "tw")
             self.assertEqual(request.url.params["language"], "zh")
+
+    def test_world_news_partial_429_falls_back_per_category_to_google_rss(self) -> None:
+        import asyncio
+
+        import httpx
+
+        world_calls = 0
+        rss_queries: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal world_calls
+            if request.url.host == "api.worldnewsapi.com":
+                world_calls += 1
+                text_param = request.url.params.get("text", "")
+                if "政府" in text_param or "音樂" in text_param:
+                    return httpx.Response(200, json=WORLD_NEWS_FIXTURE)
+                return httpx.Response(429, json={"message": "rate limit"})
+            rss_queries.append(request.url.params.get("q", ""))
+            return httpx.Response(200, text=RSS_FIXTURE)
+
+        async def exercise() -> None:
+            service = NewsService()
+            service.world_news_api_key = "world-test-secret"
+            service.world_news_retry_delay_seconds = 0.0
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                articles, errors, provider = await service._fetch_articles(client)
+                self.assertEqual(provider, "WorldNewsAPI + Google News RSS")
+                self.assertEqual(len(rss_queries), 5)
+                categories = {article.category for article in articles}
+                self.assertEqual(categories, set(CATEGORY_QUERIES))
+                self.assertEqual(errors, [])
+
+        asyncio.run(exercise())
+        self.assertGreaterEqual(world_calls, 7)
+
+    def test_world_news_402_quota_stops_early_and_uses_google_rss(self) -> None:
+        import asyncio
+
+        import httpx
+
+        world_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal world_calls
+            if request.url.host == "api.worldnewsapi.com":
+                world_calls += 1
+                return httpx.Response(402, json={"message": "quota exceeded"})
+            return httpx.Response(200, text=RSS_FIXTURE)
+
+        async def exercise() -> None:
+            service = NewsService()
+            service.world_news_api_key = "world-test-secret"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                articles, errors, provider = await service._fetch_articles(client)
+                self.assertEqual(provider, "Google News RSS")
+                self.assertEqual(len(articles), 14)
+                self.assertEqual(len(errors), 1)
+
+        asyncio.run(exercise())
+        self.assertEqual(world_calls, 1)
 
     def test_world_news_failure_uses_google_rss_backup(self) -> None:
         import asyncio
@@ -422,6 +510,19 @@ class TaiwanDailyWeatherTests(unittest.TestCase):
         self.assertNotEqual(weather_label(0), weather_label(80))
         self.assertTrue(weather_label(999))
 
+    def test_weather_labels_use_natural_readable_burmese(self) -> None:
+        self.assertEqual(weather_label(0), "ကောင်းကင်ကြည်လင်")
+        self.assertEqual(weather_label(1), "အများအားဖြင့် ကြည်လင်")
+        self.assertEqual(weather_label(51), "မိုးဖွဲဖွဲ ရွာ")
+        self.assertEqual(weather_label(80), "မိုးတစ်ခါတစ်ရံ ရွာ")
+        self.assertEqual(weather_label(95), "မိုးကြိုးမုန်တိုင်း")
+        for code in (0, 1, 2, 3, 45, 51, 61, 71, 80, 85, 95, 96):
+            label = weather_label(code)
+            self.assertNotIn("ကောင်းကင်သန်", label)
+            self.assertNotIn("ရေဖျန်းသန်", label)
+            self.assertNotIn("မိုးအချိန်အခါ", label)
+            self.assertNotIn("လျှပ်စီးမိုးသဲလဲ့", label)
+
     def test_weatherapi_is_normalized_to_shared_weather_contract(self) -> None:
         weather = normalize_weatherapi(WEATHERAPI_FIXTURE)
         self.assertEqual(weather["location"], "臺中市北區")
@@ -492,6 +593,28 @@ class TaiwanDailyApiTests(unittest.TestCase):
         response = self.client.get("/api/weather")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["location"], "臺中市北區")
+
+    def test_health_endpoints_return_ok(self) -> None:
+        for path in ("/health", "/api/health"):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_translated_page_and_api_return_saved_posts(self) -> None:
+        page = self.client.get("/translated")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("ဘာသာပြန်ပြီးသတင်းများ", page.text)
+        self.assertIn("/static/translated.js", page.text)
+
+        dashboard = self.client.get("/")
+        self.assertIn('href="/translated"', dashboard.text)
+
+        api_response = self.client.get("/api/news/translated?limit=20")
+        self.assertEqual(api_response.status_code, 200)
+        payload = api_response.json()
+        self.assertEqual(payload["limit"], 20)
+        self.assertEqual(payload["total"], len(payload["posts"]))
+        self.assertGreaterEqual(payload["total"], 1)
 
     def test_static_frontend_saves_reading_and_schedules_eight_am_reminder(self) -> None:
         script = self.client.get("/static/app.js")
@@ -677,6 +800,197 @@ class LocalLlamaAndSourcePageTests(unittest.TestCase):
                 self.assertIsNotNone(saved)
                 assert saved is not None
                 self.assertIn("မြန်မာ ဘာသာပြန်", saved["translated_content"])
+
+        asyncio.run(exercise())
+
+    def test_local_llama_is_model_running_detects_hymt3_q8_only(self) -> None:
+        import asyncio
+
+        import httpx
+
+        from taiwan_daily.local_translator import (
+            AUTO_TRANSLATE_LLAMA_MODEL,
+            LocalLlamaTranslator,
+        )
+
+        def running_hymt3(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"data": [{"id": f"/models/{AUTO_TRANSLATE_LLAMA_MODEL}"}]},
+            )
+
+        def running_other(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "Qwen3-4B-Q4_K_M.gguf"}]},
+            )
+
+        def offline(_request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("llama-server is not running")
+
+        async def exercise() -> None:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(running_hymt3)) as c1:
+                t1 = LocalLlamaTranslator(c1)
+                self.assertTrue(await t1.is_model_running())
+                self.assertEqual(t1.active_model, AUTO_TRANSLATE_LLAMA_MODEL)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(running_other)) as c2:
+                t2 = LocalLlamaTranslator(c2)
+                self.assertFalse(await t2.is_model_running())
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(offline)) as c3:
+                t3 = LocalLlamaTranslator(c3)
+                self.assertFalse(await t3.is_model_running())
+
+        asyncio.run(exercise())
+
+    def test_news_service_auto_translates_all_posts_when_hymt3_running(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        import httpx
+
+        from taiwan_daily.local_translator import AUTO_TRANSLATE_LLAMA_MODEL
+        from taiwan_daily.storage import SQLiteStorage
+
+        rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>台灣晶片研發突破 - 中央社</title>
+            <link>https://news.example.com.tw/post/1</link>
+            <pubDate>Tue, 07 Apr 2026 09:00:00 GMT</pubDate>
+            <source url="https://www.cna.com.tw">中央社</source>
+          </item>
+          <item>
+            <title>台北音樂節週末登場 - 公視新聞</title>
+            <link>https://news.example.com.tw/post/2</link>
+            <pubDate>Tue, 07 Apr 2026 08:00:00 GMT</pubDate>
+            <source url="https://news.pts.org.tw">公視新聞</source>
+          </item>
+        </channel></rss>"""
+
+        page_html = """<html><body><article>
+          <p>台灣研究團隊今日發布最新成果，未來將持續深化在地產業與國際合作。</p>
+        </article></body></html>"""
+
+        fallback_called = False
+        llama_translate_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal fallback_called, llama_translate_calls
+            if request.url.host == "127.0.0.1":
+                if request.url.path.endswith("/v1/models"):
+                    return httpx.Response(
+                        200, json={"data": [{"id": AUTO_TRANSLATE_LLAMA_MODEL}]}
+                    )
+                llama_translate_calls += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {"message": {"content": f"မြန်မာ ဘာသာပြန် {llama_translate_calls}"}}
+                        ]
+                    },
+                )
+            if "news.google.com" in request.url.host:
+                return httpx.Response(200, text=rss_xml)
+            if "news.example.com.tw" in request.url.host:
+                return httpx.Response(200, text=page_html, headers={"content-type": "text/html"})
+            fallback_called = True
+            return httpx.Response(500)
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "test.sqlite3")
+                service = NewsService(storage=storage)
+                service.world_news_api_key = ""
+                service.gemini_api_key = ""
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    payload = await service._fetch(client=client)
+                    self.assertTrue(payload["auto_translate"]["active"])
+                    self.assertEqual(payload["auto_translate"]["model"], AUTO_TRANSLATE_LLAMA_MODEL)
+                    self.assertEqual(len(payload["articles"]), 2)
+                    self.assertIsNotNone(service._auto_translate_task)
+                    assert service._auto_translate_task is not None
+                    saved_count = await service._auto_translate_task
+                    self.assertEqual(saved_count, 2)
+                saved_pages = storage.has_translated_pages(
+                    [
+                        "https://news.example.com.tw/post/1",
+                        "https://news.example.com.tw/post/2",
+                    ],
+                    "my",
+                )
+                self.assertEqual(len(saved_pages), 2)
+                self.assertFalse(fallback_called)
+
+        asyncio.run(exercise())
+
+    def test_news_service_uses_default_fallback_when_hymt3_not_running(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        import httpx
+
+        from taiwan_daily.storage import SQLiteStorage
+
+        rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>台灣資安防護升級 - 中央社</title>
+            <link>https://news.example.com.tw/post/3</link>
+            <pubDate>Tue, 07 Apr 2026 09:00:00 GMT</pubDate>
+            <source url="https://www.cna.com.tw">中央社</source>
+          </item>
+        </channel></rss>"""
+
+        llama_chat_called = False
+        mymemory_called = False
+        source_page_fetched = False
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal llama_chat_called, mymemory_called, source_page_fetched
+            if request.url.host == "127.0.0.1":
+                if request.url.path.endswith("/v1/chat/completions"):
+                    llama_chat_called = True
+                raise httpx.ConnectError("llama-server offline")
+            if "news.google.com" in request.url.host:
+                return httpx.Response(200, text=rss_xml)
+            if "api.mymemory.translated.net" in request.url.host:
+                mymemory_called = True
+                return httpx.Response(
+                    200,
+                    json={
+                        "responseStatus": 200,
+                        "responseData": {"translatedText": "ထိုင်ဝမ် ဆိုက်ဘာလုံခြုံရေး အဆင့်မြှင့်တင်"},
+                    },
+                )
+            if "news.example.com.tw" in request.url.host:
+                source_page_fetched = True
+                return httpx.Response(200, text="<html><body><p>unused</p></body></html>")
+            return httpx.Response(404)
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "test.sqlite3")
+                service = NewsService(storage=storage)
+                service.world_news_api_key = ""
+                service.gemini_api_key = ""
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    payload = await service._fetch(client=client)
+                self.assertFalse(payload["auto_translate"]["active"])
+                self.assertIsNone(payload["auto_translate"]["model"])
+                self.assertIsNone(service._auto_translate_task)
+                self.assertFalse(llama_chat_called)
+                self.assertTrue(mymemory_called)
+                self.assertFalse(source_page_fetched)
+                self.assertTrue(payload["articles"][0]["translated"])
+                self.assertEqual(
+                    payload["articles"][0]["title"],
+                    "ထိုင်ဝမ် ဆိုက်ဘာလုံခြုံရေး အဆင့်မြှင့်တင်",
+                )
 
         asyncio.run(exercise())
 

@@ -106,6 +106,36 @@ class SQLiteStorageTests(unittest.TestCase):
         self.assertEqual(stats["errors"], 2)
         self.assertEqual(translator.await_count, 2)
 
+    def test_list_translated_posts_returns_latest_twenty_with_full_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = SQLiteStorage(Path(tmp) / "news.sqlite3")
+            articles = []
+            for idx in range(25):
+                article = make_article(f"story-{idx:02d}")
+                article.published_at = datetime(2026, 12, 7, 0, idx, tzinfo=UTC)
+                article.title = f"မြန်မာ ခေါင်းစဉ် {idx:02d}"
+                article.summary = f"မြန်မာ အကျဉ်းချုပ် {idx:02d}"
+                article.translated = True
+                articles.append(article)
+            storage.save_articles(articles, "Google News RSS")
+            storage.save_translated_page(
+                url="https://example.com.tw/story-24",
+                language="my",
+                original_title="台灣人工智慧新聞",
+                translated_title="မြန်မာ ခေါင်းစဉ် 24",
+                original_content="第一段\n\n第二段",
+                translated_content="ပထမအပိုဒ်\n\nဒုတိယအပိုဒ်",
+                translator_model="Hy-MT3-1.8B-Q8_0.gguf",
+            )
+
+            posts = storage.list_translated_posts(limit=20, language="my")
+            self.assertEqual(len(posts), 20)
+            self.assertEqual(posts[0]["title"], "မြန်မာ ခေါင်းစဉ် 24")
+            self.assertTrue(posts[0]["has_full_page"])
+            self.assertEqual(posts[0]["paragraphs"], ["ပထမအပိုဒ်", "ဒုတိယအပိုဒ်"])
+            self.assertEqual(posts[0]["translator_model"], "Hy-MT3-1.8B-Q8_0.gguf")
+            self.assertEqual(posts[-1]["title"], "မြန်မာ ခေါင်းစဉ် 05")
+
 
 if __name__ == "__main__":
     unittest.main()
