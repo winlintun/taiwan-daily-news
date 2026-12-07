@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import ipaddress
 import logging
 import os
 import re
@@ -14,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -22,6 +24,11 @@ import defusedxml.ElementTree as ET
 import httpx
 
 from harness.env_loader import load_dotenv_file
+from taiwan_daily.local_translator import (
+    DEFAULT_LLAMA_ENDPOINT,
+    DEFAULT_LLAMA_MODEL,
+    LocalLlamaTranslator,
+)
 from taiwan_daily.storage import ArticleStorage, SQLiteStorage
 
 logger = logging.getLogger(__name__)
@@ -109,6 +116,105 @@ def _plain_text(value: str) -> str:
 def _normal_url(url: str) -> str:
     parts = urlsplit(url.strip())
     return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, "", ""))
+
+
+class _SourcePageParser(HTMLParser):
+    """Extract clean article paragraphs from HTML while skipping boilerplate tags."""
+
+    _SKIP_TAGS = frozenset(
+        {"script", "style", "noscript", "nav", "header", "footer", "aside", "form", "svg", "iframe"}
+    )
+    _CONTAINER_TAGS = frozenset({"article", "main"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._container_depth = 0
+        self._in_p = False
+        self._buffer: list[str] = []
+        self.container_paragraphs: list[str] = []
+        self.body_paragraphs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if lower in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if lower in self._CONTAINER_TAGS:
+            self._container_depth += 1
+        elif lower == "p":
+            self._in_p = True
+            self._buffer = []
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower in self._SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if lower in self._CONTAINER_TAGS and self._container_depth > 0:
+            self._container_depth -= 1
+        elif lower == "p" and self._in_p:
+            text = " ".join("".join(self._buffer).split())
+            self._in_p = False
+            self._buffer = []
+            if len(text) >= 15:
+                if self._container_depth > 0:
+                    self.container_paragraphs.append(text)
+                self.body_paragraphs.append(text)
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and self._in_p:
+            self._buffer.append(data)
+
+
+def extract_source_page_paragraphs(
+    html_text: str, *, max_paragraphs: int = 25, max_chars: int = 8000
+) -> list[str]:
+    """Extract deduplicated main-content paragraphs from a source news HTML page."""
+
+    parser = _SourcePageParser()
+    parser.feed(html_text)
+    parser.close()
+    candidates = parser.container_paragraphs or parser.body_paragraphs
+    paragraphs: list[str] = []
+    seen: set[str] = set()
+    total_chars = 0
+    for paragraph in candidates:
+        key = paragraph.casefold()
+        if key in seen:
+            continue
+        if total_chars + len(paragraph) > max_chars and paragraphs:
+            break
+        seen.add(key)
+        paragraphs.append(paragraph)
+        total_chars += len(paragraph)
+        if len(paragraphs) >= max_paragraphs:
+            break
+    return paragraphs
+
+
+def _validate_source_page_url(url: str) -> str:
+    """Reject non-HTTP(S) and local/private network targets before fetching."""
+
+    cleaned = url.strip()
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValueError("Invalid source page URL")
+    host = parts.hostname.lower()
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        raise ValueError("Local source page URLs are not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return cleaned
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        raise ValueError("Private IP source page URLs are not allowed")
+    return cleaned
 
 
 def _article_id(url: str, guid: str) -> str:
@@ -416,6 +522,8 @@ class NewsService:
     ) -> None:
         load_dotenv_file(Path(__file__).resolve().parents[1] / ".env")
         self.cache_seconds = cache_seconds
+        self.llama_endpoint = os.getenv("TAIWAN_DAILY_LLAMA_ENDPOINT", DEFAULT_LLAMA_ENDPOINT)
+        self.llama_model = os.getenv("TAIWAN_DAILY_LLAMA_MODEL", DEFAULT_LLAMA_MODEL)
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "")
         self.gemini_model = os.getenv("TAIWAN_DAILY_GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
         self.world_news_api_key = os.getenv("WORLD_NEWS_API_KEY", "")
@@ -425,6 +533,21 @@ class NewsService:
         self._cached: dict[str, Any] | None = None
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
+
+    def _build_translator(
+        self, client: httpx.AsyncClient
+    ) -> tuple[FallbackTranslator, LocalLlamaTranslator]:
+        local_llama = LocalLlamaTranslator(
+            client,
+            endpoint=self.llama_endpoint,
+            model=self.llama_model,
+        )
+        gemini = GeminiTranslator(
+            client,
+            api_key=self.gemini_api_key,
+            model=self.gemini_model,
+        )
+        return FallbackTranslator([local_llama, gemini, MyMemoryTranslator(client)]), local_llama
 
     async def get_news(self, force_refresh: bool = False) -> dict[str, Any]:
         if not force_refresh and self._cached and time.monotonic() < self._expires_at:
@@ -526,23 +649,116 @@ class NewsService:
         articles, rss_errors = await self._fetch_google_news(client)
         return articles, [*errors, *rss_errors], "Google News RSS"
 
+    async def translate_source_page(
+        self,
+        url: str,
+        *,
+        title: str = "",
+        client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """Fetch a news source page, translate its paragraphs into Burmese, and save to DB."""
+
+        validated_url = _validate_source_page_url(url)
+        canonical_url = _normal_url(validated_url)
+        try:
+            cached = self.storage.get_translated_page(canonical_url, "my")
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("Translated page cache read failed: %s", type(exc).__name__)
+            cached = None
+        if cached:
+            paragraphs = [p for p in cached["translated_content"].split("\n\n") if p.strip()]
+            return {
+                "url": canonical_url,
+                "original_title": cached["original_title"],
+                "translated_title": cached["translated_title"],
+                "original_content": cached["original_content"],
+                "translated_content": cached["translated_content"],
+                "paragraphs": paragraphs,
+                "cached": True,
+                "translator_model": cached["translator_model"] or self.llama_model,
+            }
+
+        async def run_with_client(active_client: httpx.AsyncClient) -> dict[str, Any]:
+            response = await active_client.get(validated_url, follow_redirects=True)
+            response.raise_for_status()
+            paragraphs = extract_source_page_paragraphs(response.text)
+            if not paragraphs:
+                raise ValueError("မူရင်းစာမျက်နှာမှ သတင်းစာသားများ ထုတ်ယူ၍မရပါ။")
+            translator, local_llama = self._build_translator(active_client)
+            translated_title = title.strip()
+            if translated_title:
+                try:
+                    translated_title = await translator(translated_title)
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    TimeoutError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    IndexError,
+                ):
+                    translated_title = title.strip()
+            translated_paragraphs: list[str] = []
+            for paragraph in paragraphs:
+                translated_paragraphs.append(await translator(paragraph))
+            original_content = "\n\n".join(paragraphs)
+            translated_content = "\n\n".join(translated_paragraphs)
+            model_name = local_llama.active_model
+            try:
+                self.storage.save_translated_page(
+                    url=canonical_url,
+                    language="my",
+                    original_title=title.strip(),
+                    translated_title=translated_title,
+                    original_content=original_content,
+                    translated_content=translated_content,
+                    translator_model=model_name,
+                )
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("Translated page cache write failed: %s", type(exc).__name__)
+            return {
+                "url": canonical_url,
+                "original_title": title.strip(),
+                "translated_title": translated_title,
+                "original_content": original_content,
+                "translated_content": translated_content,
+                "paragraphs": translated_paragraphs,
+                "cached": False,
+                "translator_model": model_name,
+            }
+
+        if client is not None:
+            return await run_with_client(client)
+        timeout = httpx.Timeout(45.0, connect=10.0)
+        headers = {"User-Agent": "TaiwanDailyReading/1.0 (personal news reader)"}
+        async with httpx.AsyncClient(timeout=timeout, headers=headers) as owned_client:
+            return await run_with_client(owned_client)
+
     async def _fetch(self) -> dict[str, Any]:
-        timeout = httpx.Timeout(15.0, connect=8.0)
+        timeout = httpx.Timeout(30.0, connect=8.0)
         headers = {"User-Agent": "TaiwanDailyReading/1.0 (personal news reader)"}
         async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
             articles, errors, provider = await self._fetch_articles(client)
             selected = select_latest_articles(articles, limit=10)
-            gemini = GeminiTranslator(
-                client,
-                api_key=self.gemini_api_key,
-                model=self.gemini_model,
-            )
-            translator = FallbackTranslator([gemini, MyMemoryTranslator(client)])
+            translator, _local_llama = self._build_translator(client)
             storage_stats = await translate_with_storage(
                 selected, translator, self.storage, provider
             )
+        try:
+            saved_pages = self.storage.has_translated_pages(
+                [_normal_url(article.url) for article in selected], "my"
+            )
+        except (sqlite3.Error, OSError):
+            saved_pages = set()
         return {
-            "articles": [article.to_dict() for article in selected],
+            "articles": [
+                {
+                    **article.to_dict(),
+                    "has_saved_page": _normal_url(article.url) in saved_pages,
+                }
+                for article in selected
+            ],
             "fetched_at": datetime.now(UTC).isoformat(),
             "errors": errors,
             "provider": provider,

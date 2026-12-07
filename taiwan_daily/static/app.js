@@ -24,6 +24,8 @@ const elements = {
 let articles = [];
 let activeFilter = "all";
 let state = loadState();
+const translatedPages = new Map();
+const expandedPageIds = new Set();
 
 function loadState() {
   const fallback = { readIds: [], completedDates: {}, lastNotificationDate: null };
@@ -103,11 +105,48 @@ function createWeatherIcon(kind = "cloud") {
   return icon;
 }
 
-async function fetchJson(url) {
-  const response = await fetch(url, { headers: { Accept: "application/json" } });
+async function fetchJson(url, options = {}) {
+  const headers = { Accept: "application/json", ...(options.headers || {}) };
+  const response = await fetch(url, { ...options, headers });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload.detail || "ဝန်ဆောင်မှုကို ချိတ်ဆက်၍မရပါ။");
   return payload;
+}
+
+async function loadTranslatedPage(article, buttonElement, containerElement) {
+  if (expandedPageIds.has(article.id) && translatedPages.has(article.id)) {
+    expandedPageIds.delete(article.id);
+    renderNews();
+    return;
+  }
+  if (translatedPages.has(article.id)) {
+    expandedPageIds.add(article.id);
+    renderNews();
+    return;
+  }
+  buttonElement.disabled = true;
+  buttonElement.textContent = "ဘာသာပြန်နေပါသည်…";
+  containerElement.hidden = false;
+  containerElement.replaceChildren(
+    makeElement("p", "page-reader-status", "မူရင်းသတင်းစာမျက်နှာကို ရယူပြီး မြန်မာဘာသာပြန်နေပါသည်…")
+  );
+  try {
+    const payload = await fetchJson("/api/news/translate-page", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: article.url, title: article.original_title || article.title }),
+    });
+    translatedPages.set(article.id, payload);
+    expandedPageIds.add(article.id);
+    article.has_saved_page = true;
+    setRead(article.id, true);
+  } catch (error) {
+    containerElement.replaceChildren(
+      makeElement("p", "translation-note", `${error.message} — မူရင်းသတင်းလင့်ခ်တွင် တိုက်ရိုက်ဖတ်နိုင်ပါသည်။`)
+    );
+    buttonElement.disabled = false;
+    buttonElement.textContent = "သတင်းအပြည့်အစုံ ဘာသာပြန်ဖတ်ရန်";
+  }
 }
 
 function formatDate(value, includeTime = true) {
@@ -191,6 +230,20 @@ function renderNews() {
     }
 
     const actions = makeElement("div", "news-actions");
+    const readerPanel = makeElement("div", "page-reader");
+    const savedPage = translatedPages.get(article.id);
+    const isExpanded = expandedPageIds.has(article.id) && Boolean(savedPage);
+    readerPanel.hidden = !isExpanded;
+
+    const translateBtnLabel = isExpanded
+      ? "အပြည့်အစုံ ပိတ်မည်"
+      : (article.has_saved_page || savedPage)
+        ? "သိမ်းထားပြီးသား အပြည့်အစုံ ဖတ်ရန်"
+        : "သတင်းအပြည့်အစုံ ဘာသာပြန်ဖတ်ရန်";
+    const translateButton = makeElement("button", "translate-button", translateBtnLabel);
+    translateButton.type = "button";
+    translateButton.addEventListener("click", () => loadTranslatedPage(article, translateButton, readerPanel));
+
     const link = makeElement("a", "news-link", "မူရင်းသတင်း ဖတ်ရန်");
     link.href = article.url;
     link.target = "_blank";
@@ -200,8 +253,20 @@ function renderNews() {
     button.type = "button";
     button.setAttribute("aria-pressed", String(isRead));
     button.addEventListener("click", () => setRead(article.id, !isRead));
-    actions.append(link, button);
+    actions.append(translateButton, link, button);
     content.append(actions);
+
+    if (isExpanded && savedPage) {
+      const badgeText = savedPage.cached
+        ? `Database မှ ယူထားသည် · ${savedPage.translator_model || "Local Model"}`
+        : `ဘာသာပြန်ပြီး Database ထဲ သိမ်းပြီးပါပြီ · ${savedPage.translator_model || "Local Model"}`;
+      readerPanel.append(makeElement("p", "page-reader-meta", badgeText));
+      const paragraphs = Array.isArray(savedPage.paragraphs) ? savedPage.paragraphs : [];
+      paragraphs.forEach((paragraph) => {
+        readerPanel.append(makeElement("p", "page-reader-paragraph", paragraph));
+      });
+    }
+    content.append(readerPanel);
     card.append(content);
     elements.newsList.append(card);
   });

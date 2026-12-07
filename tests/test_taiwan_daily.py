@@ -164,6 +164,23 @@ class FakeNewsService:
             "total": 1,
         }
 
+    async def translate_source_page(
+        self, url: str, *, title: str = ""
+    ) -> dict[str, Any]:
+        return {
+            "url": url,
+            "original_title": title or "原標題",
+            "translated_title": "မြန်မာ ခေါင်းစဉ်",
+            "original_content": "台灣科技新聞第一段。\n\n台灣科技新聞第二段。",
+            "translated_content": "ထိုင်ဝမ် နည်းပညာသတင်း ပထမပိုဒ်။\n\nထိုင်ဝမ် နည်းပညာသတင်း ဒုတိယပိုဒ်။",
+            "paragraphs": [
+                "ထိုင်ဝမ် နည်းပညာသတင်း ပထမပိုဒ်။",
+                "ထိုင်ဝမ် နည်းပညာသတင်း ဒုတိယပိုဒ်။",
+            ],
+            "cached": False,
+            "translator_model": "Hy-MT3-1.8B",
+        }
+
 
 class FakeWeatherService:
     async def get_weather(self) -> dict[str, Any]:
@@ -491,6 +508,177 @@ class TaiwanDailyApiTests(unittest.TestCase):
         self.assertIn("weather-icon", styles.text)
         self.assertIn("@keyframes", styles.text)
         self.assertIn("prefers-reduced-motion", styles.text)
+
+    def test_translate_page_endpoint_returns_translated_paragraphs(self) -> None:
+        response = self.client.post(
+            "/api/news/translate-page",
+            json={"url": "https://example.com.tw/news/123", "title": "台灣科技新聞"},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["url"], "https://example.com.tw/news/123")
+        self.assertEqual(len(payload["paragraphs"]), 2)
+        self.assertIn("မြန်မာ", payload["translated_title"])
+        self.assertEqual(payload["translator_model"], "Hy-MT3-1.8B")
+
+    def test_static_frontend_supports_source_page_translation_reader(self) -> None:
+        script = self.client.get("/static/app.js")
+        self.assertIn("/api/news/translate-page", script.text)
+
+
+class LocalLlamaAndSourcePageTests(unittest.TestCase):
+    def test_local_llama_builds_hy_mt_prompt_and_strips_think_tags(self) -> None:
+        import asyncio
+        import json
+
+        import httpx
+
+        from taiwan_daily.local_translator import LocalLlamaTranslator
+
+        captured: dict[str, Any] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(200, json={"data": [{"id": "Hy-MT3-1.8B-Q8_0.gguf"}]})
+            captured["url"] = str(request.url)
+            captured["payload"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "<think>internal</think>ထိုင်ဝမ် ဉာဏ်ရည်တုသတင်း"
+                            }
+                        }
+                    ]
+                },
+            )
+
+        async def exercise() -> None:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                translator = LocalLlamaTranslator(
+                    client,
+                    endpoint="http://127.0.0.1:9931/v1/chat/completions",
+                )
+                result = await translator("台灣人工智慧有新進展")
+                self.assertEqual(result, "ထိုင်ဝမ် ဉာဏ်ရည်တုသတင်း")
+                self.assertEqual(translator.active_model, "Hy-MT3-1.8B-Q8_0.gguf")
+
+        asyncio.run(exercise())
+        self.assertEqual(captured["url"], "http://127.0.0.1:9931/v1/chat/completions")
+        prompt = captured["payload"]["messages"][0]["content"]
+        self.assertIn("将以下文本翻译为缅甸语", prompt)
+        self.assertEqual(captured["payload"]["temperature"], 0.7)
+
+    def test_local_llama_supports_milmmt_completions_endpoint(self) -> None:
+        import asyncio
+        import json
+
+        import httpx
+
+        from taiwan_daily.local_translator import LocalLlamaTranslator
+
+        captured: dict[str, Any] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(200, json={"data": [{"id": "MiLMMT-46-4B-v1.0.Q4_K_M.gguf"}]})
+            captured["url"] = str(request.url)
+            captured["payload"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={"choices": [{"text": "ထိုင်ဝမ် သတင်း"}]},
+            )
+
+        async def exercise() -> None:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                translator = LocalLlamaTranslator(client)
+                result = await translator("台灣新聞")
+                self.assertEqual(result, "ထိုင်ဝမ် သတင်း")
+
+        asyncio.run(exercise())
+        self.assertEqual(captured["url"], "http://127.0.0.1:9931/v1/completions")
+        self.assertIn("Chinese (Traditional)", captured["payload"]["prompt"])
+
+    def test_extract_source_page_paragraphs_ignores_scripts_nav_and_footer(self) -> None:
+        from taiwan_daily.news import extract_source_page_paragraphs
+
+        sample_html = """<!doctype html>
+        <html><head><script>var secret = 1;</script><style>.a{color:red}</style></head>
+        <body>
+          <nav><p>首頁 政治 科技</p></nav>
+          <article>
+            <p>台灣研究團隊今日公布最新人工智慧語言模型研究成果，效能大幅提升。</p>
+            <p>此計畫獲得多所大學與產業夥伴支持，預計明年開放學術界免費測試使用。</p>
+            <p>短</p>
+          </article>
+          <footer><p>版權所有 翻印必究</p></footer>
+        </body></html>"""
+        paragraphs = extract_source_page_paragraphs(sample_html)
+        self.assertEqual(len(paragraphs), 2)
+        self.assertIn("最新人工智慧語言模型", paragraphs[0])
+        self.assertNotIn("版權所有", " ".join(paragraphs))
+        self.assertNotIn("var secret", " ".join(paragraphs))
+
+    def test_source_page_translation_saves_to_sqlite_and_reuses_without_overwrite(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        import httpx
+
+        from taiwan_daily.storage import SQLiteStorage
+
+        fetch_calls = 0
+        translate_calls = 0
+
+        sample_html = """<html><body><article>
+          <p>台灣科技產業今日宣布擴大投資半導體研發中心，創造更多就業機會。</p>
+          <p>經濟部表示將持續協助在地企業進行數位轉型與國際合作交流。</p>
+        </article></body></html>"""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal fetch_calls, translate_calls
+            if request.url.host == "127.0.0.1":
+                if request.url.path.endswith("/v1/models"):
+                    return httpx.Response(200, json={"data": [{"id": "Hy-MT3-1.8B"}]})
+                translate_calls += 1
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": f"မြန်မာ ဘာသာပြန် {translate_calls}"}}]},
+                )
+            fetch_calls += 1
+            return httpx.Response(200, text=sample_html, headers={"content-type": "text/html"})
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = Path(tmpdir) / "test.sqlite3"
+                storage = SQLiteStorage(db_path)
+                service = NewsService(storage=storage)
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    first = await service.translate_source_page(
+                        "https://news.example.com.tw/article/99?utm_source=test",
+                        title="台灣科技新聞",
+                        client=client,
+                    )
+                    second = await service.translate_source_page(
+                        "https://news.example.com.tw/article/99",
+                        title="台灣科技新聞",
+                        client=client,
+                    )
+                self.assertFalse(first["cached"])
+                self.assertTrue(second["cached"])
+                self.assertEqual(first["translated_content"], second["translated_content"])
+                self.assertEqual(len(first["paragraphs"]), 2)
+                self.assertEqual(fetch_calls, 1)
+                self.assertEqual(translate_calls, 3)  # title + 2 paragraphs
+                saved = storage.get_translated_page("https://news.example.com.tw/article/99", "my")
+                self.assertIsNotNone(saved)
+                assert saved is not None
+                self.assertIn("မြန်မာ ဘာသာပြန်", saved["translated_content"])
+
+        asyncio.run(exercise())
 
 
 if __name__ == "__main__":

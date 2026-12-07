@@ -11,12 +11,18 @@ import httpx
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from taiwan_daily.news import NewsService
 from taiwan_daily.weather import WeatherService
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class TranslatePageRequest(BaseModel):
+    url: str
+    title: str = ""
 
 
 def create_app(news_service: Any | None = None, weather_service: Any | None = None) -> FastAPI:
@@ -42,6 +48,21 @@ def create_app(news_service: Any | None = None, weather_service: Any | None = No
                     "errors": ["သတင်းဝန်ဆောင်မှု ခဏမရနိုင်ပါ။ နောက်မှ ပြန်စမ်းပါ။"],
                     "total": 0,
                 },
+            )
+
+    @app.post("/api/news/translate-page", response_model=None)
+    async def translate_page(body: TranslatePageRequest) -> dict[str, Any] | JSONResponse:
+        try:
+            return await app.state.news_service.translate_source_page(
+                body.url, title=body.title
+            )
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except (httpx.HTTPError, OSError, TimeoutError) as exc:
+            logger.warning("Source page translation failed: %s", type(exc).__name__)
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "မူရင်းသတင်းစာမျက်နှာကို ဘာသာပြန်၍မရသေးပါ။ နောက်မှ ပြန်စမ်းပါ။"},
             )
 
     @app.get("/api/weather", response_model=None)

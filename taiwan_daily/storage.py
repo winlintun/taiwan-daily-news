@@ -32,6 +32,20 @@ CREATE INDEX IF NOT EXISTS idx_translated_news_published
 ON translated_news(published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_translated_news_sync
 ON translated_news(postgres_synced_at);
+CREATE TABLE IF NOT EXISTS translated_pages (
+    url TEXT NOT NULL,
+    language TEXT NOT NULL,
+    original_title TEXT NOT NULL DEFAULT '',
+    translated_title TEXT NOT NULL DEFAULT '',
+    original_content TEXT NOT NULL,
+    translated_content TEXT NOT NULL,
+    translator_model TEXT NOT NULL DEFAULT '',
+    translated_at TEXT NOT NULL,
+    postgres_synced_at TEXT,
+    PRIMARY KEY (url, language)
+);
+CREATE INDEX IF NOT EXISTS idx_translated_pages_time
+ON translated_pages(translated_at DESC);
 """
 
 
@@ -45,6 +59,25 @@ class ArticleStorage(Protocol):
 
     def save_articles(self, articles: list[Article], provider: str) -> int:
         """Insert successful translations and return the number of new rows."""
+
+    def get_translated_page(self, url: str, language: str = "my") -> dict[str, str] | None:
+        """Return a cached full-page translation by canonical URL and language."""
+
+    def save_translated_page(
+        self,
+        *,
+        url: str,
+        language: str,
+        original_title: str,
+        translated_title: str,
+        original_content: str,
+        translated_content: str,
+        translator_model: str,
+    ) -> bool:
+        """Insert a full-page translation without overwriting existing rows."""
+
+    def has_translated_pages(self, urls: list[str], language: str = "my") -> set[str]:
+        """Return the subset of canonical URLs that already have saved full-page translations."""
 
 
 class SQLiteStorage:
@@ -125,3 +158,81 @@ class SQLiteStorage:
                 rows,
             )
             return connection.total_changes - before
+
+    def get_translated_page(self, url: str, language: str = "my") -> dict[str, str] | None:
+        if not url:
+            return None
+        self._ensure_schema()
+        with sqlite3.connect(self.path, timeout=5.0) as connection:
+            row = connection.execute(
+                """
+                SELECT original_title, translated_title, original_content,
+                       translated_content, translator_model, translated_at
+                FROM translated_pages
+                WHERE language = ? AND url = ?
+                """,
+                (language, url),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "url": url,
+            "original_title": row[0],
+            "translated_title": row[1],
+            "original_content": row[2],
+            "translated_content": row[3],
+            "translator_model": row[4],
+            "translated_at": row[5],
+        }
+
+    def save_translated_page(
+        self,
+        *,
+        url: str,
+        language: str,
+        original_title: str,
+        translated_title: str,
+        original_content: str,
+        translated_content: str,
+        translator_model: str,
+    ) -> bool:
+        if not url or not translated_content.strip():
+            return False
+        self._ensure_schema()
+        translated_at = datetime.now(UTC).isoformat()
+        with sqlite3.connect(self.path, timeout=5.0) as connection:
+            before = connection.total_changes
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO translated_pages (
+                    url, language, original_title, translated_title,
+                    original_content, translated_content, translator_model, translated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    url,
+                    language,
+                    original_title,
+                    translated_title,
+                    original_content,
+                    translated_content,
+                    translator_model,
+                    translated_at,
+                ),
+            )
+            return (connection.total_changes - before) > 0
+
+    def has_translated_pages(self, urls: list[str], language: str = "my") -> set[str]:
+        if not urls:
+            return set()
+        self._ensure_schema()
+        found: set[str] = set()
+        with sqlite3.connect(self.path, timeout=5.0) as connection:
+            for url in urls:
+                row = connection.execute(
+                    "SELECT 1 FROM translated_pages WHERE language = ? AND url = ?",
+                    (language, url),
+                ).fetchone()
+                if row:
+                    found.add(url)
+        return found
