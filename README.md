@@ -33,3 +33,10 @@ Runtime state — memory `*.json`/`*.lock` files, logs, and CLI tooling state su
 ## Personal Guardrail Standard (PGS v1 — 個人護欄標準)
 - **Core Rule:** `PERSONAL_PROFILE.yaml` မဖြည့်ဘဲ / `guardrail_gate.check()` မအောင်မြင်ဘဲ ကုဒ်အသစ် မရေးရပါ။
 - **5 Habit Guardrails:** WIP Limit = 1, Task Tagging (`DIY/BUY/AGENT/DELEGATE`), Time-box 2h + DoD, Code Style/Linter, Shiny Object 7-day Cooldown (`ideas/parking_lot.md`).
+
+## Taiwan Daily Reading (Ubuntu Docker Dev + Cloudflare Tunnel)
+```bash
+docker compose up -d --build                     # Start dev container (127.0.0.1:8000)
+curl http://127.0.0.1:8000/health                # Health check
+```
+Expose securely via **Cloudflare Tunnel → Add Route** pointing to `http://127.0.0.1:8000`. Full details in [taiwan_daily/README.md](taiwan_daily/README.md).
