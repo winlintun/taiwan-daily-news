@@ -212,7 +212,14 @@ async function loadTranslatedPage(article, buttonElement, containerElement) {
     const payload = await fetchJson("/api/news/translate-page", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: article.url, title: article.original_title || article.title }),
+      body: JSON.stringify({
+        url: article.url,
+        title: article.original_title || article.title,
+        kind: "news",
+        source: article.source || "",
+        category: article.category || "",
+        published_at: article.published_at || "",
+      }),
     });
     translatingPageIds.delete(article.id);
     if (payload.translated === false || !(Array.isArray(payload.paragraphs) && payload.paragraphs.length)) {

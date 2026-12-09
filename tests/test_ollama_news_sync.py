@@ -85,7 +85,7 @@ class OllamaNewsSyncTests(unittest.TestCase):
                         }
                     ]
                 )
-                service = NewsService(storage=storage)
+                service = NewsService(storage=storage, postgres_store=False)
                 service._fetch = AsyncMock(side_effect=AssertionError("Should read saved DB"))  # type: ignore[method-assign]
 
                 payload = await service.get_news()
@@ -272,6 +272,7 @@ class OllamaNewsSyncTests(unittest.TestCase):
                         cooldown_seconds=0.0,
                         news_service=service,
                         sqlite_storage=storage,
+                        postgres_store=False,
                         client=client,
                     )
 
@@ -377,6 +378,7 @@ class OllamaNewsSyncTests(unittest.TestCase):
                         cooldown_seconds=0.0,
                         news_service=service,
                         sqlite_storage=storage,
+                        postgres_store=False,
                         client=client,
                         progress_callback=progress_lines.append,
                     )
@@ -583,7 +585,7 @@ class OllamaNewsSyncTests(unittest.TestCase):
                         }
                     ]
                 )
-                service = NewsService(storage=storage)
+                service = NewsService(storage=storage, postgres_store=False)
                 first = await service.get_news()
                 self.assertEqual(first["total"], 1)
 
@@ -644,7 +646,7 @@ class OllamaNewsSyncTests(unittest.TestCase):
                     translator_model="gemma4:12b",
                 )
 
-                service = NewsService(storage=storage)
+                service = NewsService(storage=storage, postgres_store=False)
                 # 1. /api/news/translated should include BOTH translated_pages AND ollama_translated_news
                 archive = service.get_translated_posts(limit=20)
                 urls = [p["url"] for p in archive["posts"]]
@@ -782,6 +784,7 @@ class OllamaNewsSyncTests(unittest.TestCase):
                         cooldown_seconds=0.0,
                         news_service=service,
                         sqlite_storage=storage,
+                        postgres_store=False,
                         client=client,
                     )
 

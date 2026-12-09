@@ -557,8 +557,11 @@ class NewsService:
         self.storage = storage or SQLiteStorage(
             Path(__file__).resolve().parents[1] / "instance" / "taiwan_daily.sqlite3"
         )
-        if postgres_store is not None:
-            self.postgres_store: Any | None = postgres_store
+        if postgres_store is False:
+            # Explicit opt-out (tests / offline runs): never auto-detect PostgreSQL.
+            self.postgres_store: Any | None = None
+        elif postgres_store is not None:
+            self.postgres_store = postgres_store
         else:
             pg_dsn = build_postgres_dsn()
             self.postgres_store = PostgresOllamaNewsStore(pg_dsn) if pg_dsn else None
@@ -662,34 +665,48 @@ class NewsService:
             logger.warning("Persistent news cache write failed: %s", type(exc).__name__)
 
     def _load_ollama_db_news(self, limit: int = 10) -> dict[str, Any] | None:
-        """Read saved Ollama-translated news from PostgreSQL first, then SQLite backup."""
+        """Read saved Ollama-translated news, merging PostgreSQL + SQLite with dedupe."""
         articles: list[dict[str, Any]] = []
-        backend_label = ""
+        seen_urls: set[str] = set()
+        pg_contributed = False
+        sqlite_contributed = False
         if self.postgres_store is not None:
             pg_lister = getattr(self.postgres_store, "list_ollama_news", None)
             if callable(pg_lister):
                 try:
-                    articles = pg_lister(limit=limit, language="my")
-                    if articles:
-                        backend_label = "PostgreSQL"
+                    for row in pg_lister(limit=limit, language="my"):
+                        key = _normal_url(str(row.get("url") or ""))
+                        if key and key not in seen_urls:
+                            seen_urls.add(key)
+                            articles.append(row)
+                    pg_contributed = bool(articles)
                 except (RuntimeError, OSError, ValueError, TypeError) as exc:
                     logger.warning(
                         "PostgreSQL ollama_translated_news read failed, using SQLite backup: %s",
                         type(exc).__name__,
                     )
-        if not articles:
-            sqlite_lister = getattr(self.storage, "list_ollama_news", None)
-            if callable(sqlite_lister):
-                try:
-                    articles = sqlite_lister(limit=limit, language="my")
-                    if articles:
-                        backend_label = f"{self.storage.backend_name} Backup"
-                except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
-                    logger.warning(
-                        "SQLite ollama_translated_news read failed: %s", type(exc).__name__
-                    )
+        sqlite_lister = getattr(self.storage, "list_ollama_news", None)
+        if callable(sqlite_lister):
+            try:
+                sqlite_rows = sqlite_lister(limit=limit, language="my")
+                for row in sqlite_rows:
+                    key = _normal_url(str(row.get("url") or ""))
+                    if key and key not in seen_urls:
+                        seen_urls.add(key)
+                        articles.append(row)
+                sqlite_contributed = bool(sqlite_rows)
+            except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+                logger.warning(
+                    "SQLite ollama_translated_news read failed: %s", type(exc).__name__
+                )
         if not articles:
             return None
+        if pg_contributed and sqlite_contributed:
+            backend_label = "PostgreSQL + SQLite"
+        elif pg_contributed:
+            backend_label = "PostgreSQL"
+        else:
+            backend_label = f"{self.storage.backend_name} Backup"
         normalized_urls = [_normal_url(str(item.get("url") or "")) for item in articles]
         saved_pages: set[str] = set()
         if self.postgres_store is not None:
@@ -976,26 +993,36 @@ class NewsService:
         """Return latest saved Burmese translated posts (full pages + Ollama news) from PG/SQLite."""
 
         safe_limit = max(1, min(int(limit), 100))
-        posts: list[dict[str, Any]] = []
-        seen_urls: set[str] = set()
+        pg_posts: list[dict[str, Any]] = []
         if self.postgres_store is not None:
             pg_lister = getattr(self.postgres_store, "list_translated_posts", None)
             if callable(pg_lister):
                 try:
-                    posts = pg_lister(limit=safe_limit, language="my")
+                    pg_posts = pg_lister(limit=safe_limit, language="my")
                 except (RuntimeError, OSError, ValueError, TypeError) as exc:
                     logger.warning(
                         "PostgreSQL translated_pages read failed, using SQLite: %s",
                         type(exc).__name__,
                     )
-        if not posts:
-            try:
-                posts = self.storage.list_translated_posts(limit=safe_limit, language="my")
-            except (sqlite3.Error, OSError) as exc:
-                logger.warning("Saved translated posts read failed: %s", type(exc).__name__)
-                posts = []
+        try:
+            sqlite_posts = self.storage.list_translated_posts(limit=safe_limit, language="my")
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("Saved translated posts read failed: %s", type(exc).__name__)
+            sqlite_posts = []
+
+        # Merge instead of either/or so a partially synced PostgreSQL never masks
+        # locally saved SQLite translations.
+        posts: list[dict[str, Any]] = []
+        seen_post_urls: set[str] = set()
+        for post in [*pg_posts, *sqlite_posts]:
+            key = _normal_url(str(post.get("url") or ""))
+            if not key or key in seen_post_urls:
+                continue
+            seen_post_urls.add(key)
+            posts.append(post)
 
         cleaned_posts: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
         for post in posts:
             url_key = _normal_url(str(post.get("url") or ""))
             if not url_key or url_key in seen_urls:
@@ -1016,22 +1043,31 @@ class NewsService:
             seen_urls.add(url_key)
             cleaned_posts.append(post_copy)
 
-        # Also include Burmese-translated items from ollama_translated_news (PG first, then SQLite)
+        # Also include Burmese-translated items from ollama_translated_news,
+        # merging PostgreSQL + SQLite rows instead of either/or.
         ollama_rows: list[dict[str, Any]] = []
+        seen_ollama_urls: set[str] = set()
         if self.postgres_store is not None:
             pg_ollama = getattr(self.postgres_store, "list_ollama_news", None)
             if callable(pg_ollama):
                 try:
-                    ollama_rows = pg_ollama(limit=safe_limit, language="my")
+                    for row in pg_ollama(limit=safe_limit, language="my"):
+                        key = _normal_url(str(row.get("url") or ""))
+                        if key and key not in seen_ollama_urls:
+                            seen_ollama_urls.add(key)
+                            ollama_rows.append(row)
                 except (RuntimeError, OSError, ValueError, TypeError):
-                    ollama_rows = []
-        if not ollama_rows:
-            sqlite_ollama = getattr(self.storage, "list_ollama_news", None)
-            if callable(sqlite_ollama):
-                try:
-                    ollama_rows = sqlite_ollama(limit=safe_limit, language="my")
-                except (sqlite3.Error, OSError):
-                    ollama_rows = []
+                    pass
+        sqlite_ollama = getattr(self.storage, "list_ollama_news", None)
+        if callable(sqlite_ollama):
+            try:
+                for row in sqlite_ollama(limit=safe_limit, language="my"):
+                    key = _normal_url(str(row.get("url") or ""))
+                    if key and key not in seen_ollama_urls:
+                        seen_ollama_urls.add(key)
+                        ollama_rows.append(row)
+            except (sqlite3.Error, OSError):
+                pass
 
         for row in ollama_rows:
             url_key = _normal_url(str(row.get("url") or ""))
@@ -1060,6 +1096,14 @@ class NewsService:
                 }
             )
 
+        cleaned_posts.sort(
+            key=lambda item: (
+                str(item.get("published_at") or ""),
+                str(item.get("translated_at") or ""),
+                str(item.get("fetched_at") or ""),
+            ),
+            reverse=True,
+        )
         cleaned_posts = cleaned_posts[:safe_limit]
         return {
             "posts": cleaned_posts,
@@ -1072,9 +1116,20 @@ class NewsService:
         url: str,
         *,
         title: str = "",
+        kind: str = "news",
+        source: str = "",
+        category: str = "",
+        published_at: str = "",
         client: httpx.AsyncClient | None = None,
+        queue_if_untranslated: bool = False,
     ) -> dict[str, Any]:
-        """Fetch a news source page, translate its paragraphs into Burmese, and save to DB."""
+        """Fetch a news source page, translate its paragraphs into Burmese, and save to DB.
+
+        When ``queue_if_untranslated`` is set (website button clicks), an untranslated
+        page is queued into ``pending_translations`` for the manual Ollama CLI instead
+        of attempting an inline translation. The background auto-translate task keeps
+        the inline path by leaving the flag off.
+        """
 
         validated_url = _validate_source_page_url(url)
         canonical_url = _normal_url(validated_url)
@@ -1108,44 +1163,65 @@ class NewsService:
                 "translator_model": cached["translator_model"] or self.llama_model,
             }
 
-        hy_mt_disabled = os.getenv("TAIWAN_DAILY_ENABLE_HY_MT_AUTO", "true").strip().lower() in {
-            "0",
-            "false",
-            "no",
-            "off",
-        }
-        if hy_mt_disabled:
-            ollama_rows: list[dict[str, Any]] = []
-            if self.postgres_store is not None:
-                pg_ollama = getattr(self.postgres_store, "list_ollama_news", None)
-                if callable(pg_ollama):
-                    try:
-                        ollama_rows = pg_ollama(limit=50, language="my")
-                    except (RuntimeError, OSError, ValueError, TypeError):
-                        ollama_rows = []
-            if not ollama_rows:
-                sqlite_ollama = getattr(self.storage, "list_ollama_news", None)
-                if callable(sqlite_ollama):
-                    try:
-                        ollama_rows = sqlite_ollama(limit=50, language="my")
-                    except (sqlite3.Error, OSError):
-                        ollama_rows = []
-            for row in ollama_rows:
-                if _normal_url(str(row.get("url") or "")) != canonical_url:
-                    continue
-                summary = str(row.get("summary") or "").strip()
-                burmese_paras = _filter_burmese_paragraphs(summary) if summary else []
-                if burmese_paras and _BURMESE_SCRIPT_RE.search(burmese_paras[0]):
-                    return {
-                        "url": canonical_url,
-                        "original_title": str(row.get("original_title") or title.strip()),
-                        "translated_title": str(row.get("title") or title.strip()),
-                        "original_content": str(row.get("original_summary") or ""),
-                        "translated_content": "\n\n".join(burmese_paras),
-                        "paragraphs": burmese_paras,
-                        "cached": True,
-                        "translator_model": str(row.get("translator_model") or "Ollama"),
-                    }
+        # DB-only lookup of saved Ollama titles/summaries (no HTTP) for either MT mode.
+        ollama_rows: list[dict[str, Any]] = []
+        if self.postgres_store is not None:
+            pg_ollama = getattr(self.postgres_store, "list_ollama_news", None)
+            if callable(pg_ollama):
+                try:
+                    ollama_rows = pg_ollama(limit=50, language="my")
+                except (RuntimeError, OSError, ValueError, TypeError):
+                    ollama_rows = []
+        if not ollama_rows:
+            sqlite_ollama = getattr(self.storage, "list_ollama_news", None)
+            if callable(sqlite_ollama):
+                try:
+                    ollama_rows = sqlite_ollama(limit=50, language="my")
+                except (sqlite3.Error, OSError):
+                    ollama_rows = []
+        for row in ollama_rows:
+            if _normal_url(str(row.get("url") or "")) != canonical_url:
+                continue
+            summary = str(row.get("summary") or "").strip()
+            burmese_paras = _filter_burmese_paragraphs(summary) if summary else []
+            if burmese_paras and _BURMESE_SCRIPT_RE.search(burmese_paras[0]):
+                return {
+                    "url": canonical_url,
+                    "original_title": str(row.get("original_title") or title.strip()),
+                    "translated_title": str(row.get("title") or title.strip()),
+                    "original_content": str(row.get("original_summary") or ""),
+                    "translated_content": "\n\n".join(burmese_paras),
+                    "paragraphs": burmese_paras,
+                    "cached": True,
+                    "translator_model": str(row.get("translator_model") or "Ollama"),
+                }
+
+        if queue_if_untranslated:
+            queued = False
+            queue_saver = getattr(self.storage, "save_pending_translation", None)
+            if callable(queue_saver):
+                try:
+                    queued = queue_saver(
+                        {
+                            "url": canonical_url,
+                            "kind": kind,
+                            "original_title": title.strip(),
+                            "source": source,
+                            "category": category,
+                            "published_at": published_at,
+                        },
+                        "my",
+                    )
+                except (sqlite3.Error, OSError) as exc:
+                    logger.warning(
+                        "Pending translation queue write failed: %s", type(exc).__name__
+                    )
+            detail = (
+                "ဤသတင်းကို မြန်မာဘာသာ မပြန်ရသေးပါ — ဘာသာပြန်ရန် စာရင်းထဲ သွင်းပြီးပါပြီ။ "
+                "python3 scripts/translate_news_ollama.py ကို run ပြီးပါက မြန်မာဘာသာပြန် ဖတ်နိုင်ပါမည်။"
+                if queued
+                else "ဤသတင်းကို မြန်မာဘာသာ မပြန်ရသေးပါ။ နောက်မှ ပြန်စမ်းပါ။"
+            )
             return {
                 "url": canonical_url,
                 "original_title": title.strip(),
@@ -1155,7 +1231,8 @@ class NewsService:
                 "paragraphs": [],
                 "cached": False,
                 "translated": False,
-                "detail": "ဤသတင်းကို မြန်မာဘာသာ မပြန်ရသေးပါ။",
+                "queued": queued,
+                "detail": detail,
                 "translator_model": "",
             }
 

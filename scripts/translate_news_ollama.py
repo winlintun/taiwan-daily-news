@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import logging
 import os
+import sqlite3
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -158,13 +159,19 @@ async def translate_and_save_latest_news(
     cooldown_seconds: float = 0.5,
     translate_source_pages: bool = True,
     force: bool = False,
+    pending_only: bool = False,
+    pending_limit: int = 100,
     news_service: NewsService | None = None,
     sqlite_storage: SQLiteStorage | None = None,
     postgres_store: Any | None = None,
     client: httpx.AsyncClient | None = None,
     progress_callback: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
-    """Fetch latest Taiwan news, translate via local Ollama, and save to SQLite & PostgreSQL."""
+    """Translate the pending queue (user-requested) first, then the latest Taiwan news.
+
+    Pending items come from website button clicks saved in ``pending_translations``.
+    All translations are saved to SQLite (backup) and PostgreSQL when reachable.
+    """
     load_dotenv_file(ROOT_DIR / ".env")
     storage = sqlite_storage or SQLiteStorage(ROOT_DIR / "instance" / "taiwan_daily.sqlite3")
     service = news_service or NewsService(storage=storage)
@@ -173,11 +180,15 @@ async def translate_and_save_latest_news(
         if progress_callback is not None:
             progress_callback(message)
 
-    pg_store = postgres_store
-    if pg_store is None:
-        pg_dsn = build_postgres_dsn()
-        if pg_dsn:
-            pg_store = PostgresOllamaNewsStore(pg_dsn)
+    # False explicitly disables PostgreSQL (tests / offline runs); None auto-detects from env.
+    if postgres_store is False:
+        pg_store = None
+    else:
+        pg_store = postgres_store
+        if pg_store is None:
+            pg_dsn = build_postgres_dsn()
+            if pg_dsn:
+                pg_store = PostgresOllamaNewsStore(pg_dsn)
 
     async def _run(active_client: httpx.AsyncClient) -> dict[str, Any]:
         active_model = (model or "").strip() or await detect_ollama_model(active_client, endpoint)
@@ -192,11 +203,209 @@ async def translate_and_save_latest_news(
             retry_delay_seconds=retry_delay_seconds,
         )
 
-        _emit("[Ollama Translate] Fetching latest Taiwan news...")
-        raw_articles, errors, provider = await service._fetch_articles(active_client)
-        selected = select_latest_articles(raw_articles, limit=max(1, int(limit)))
-        total = len(selected)
-        _emit(f"[Ollama Translate] Fetched {total} articles via {provider}")
+        pages_saved_sqlite = 0
+        pages_saved_postgres = 0
+        now_iso = datetime.now(UTC).isoformat()
+
+        async def _fetch_and_save_full_page(
+            *,
+            validated_url: str,
+            canonical_url: str,
+            original_title: str,
+            translated_title: str,
+            label: str,
+        ) -> dict[str, Any] | None:
+            """Fetch the source page, translate its paragraphs, save to SQLite + PostgreSQL."""
+            try:
+                try:
+                    page_resp = await active_client.get(
+                        validated_url, follow_redirects=True, timeout=25.0
+                    )
+                except (httpx.ConnectTimeout, httpx.ConnectError):
+                    if not validated_url.startswith("http://"):
+                        raise
+                    https_url = "https://" + validated_url[len("http://") :]
+                    page_resp = await active_client.get(
+                        https_url, follow_redirects=True, timeout=25.0
+                    )
+                page_resp.raise_for_status()
+                paragraphs = extract_source_page_paragraphs(page_resp.text)
+            except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                _emit(f"{label} Source fetch skipped ({type(exc).__name__})")
+                return None
+            if not paragraphs:
+                _emit(f"{label} No source paragraphs found")
+                return None
+            translated_paragraphs: list[str] = []
+            translated_ok = 0
+            p_total = len(paragraphs)
+            for p_idx, paragraph in enumerate(paragraphs, start=1):
+                if cooldown_seconds > 0:
+                    await asyncio.sleep(cooldown_seconds)
+                p_started = time.monotonic()
+                try:
+                    burmese_para = await translator(paragraph)
+                    translated_paragraphs.append(burmese_para)
+                    translated_ok += 1
+                    p_elapsed = time.monotonic() - p_started
+                    _emit(f"{label} Source [{p_idx}/{p_total}] OK ({p_elapsed:.1f}s)")
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    TimeoutError,
+                    ValueError,
+                    TypeError,
+                ) as exc:
+                    translated_paragraphs.append(paragraph)
+                    _emit(f"{label} Source [{p_idx}/{p_total}] skipped ({type(exc).__name__})")
+            if translated_ok == 0:
+                _emit(f"{label} Full page not saved (no paragraph translated)")
+                return None
+            original_content = "\n\n".join(paragraphs)
+            translated_content = "\n\n".join(translated_paragraphs)
+            nonlocal pages_saved_sqlite, pages_saved_postgres
+            if storage.save_translated_page(
+                url=canonical_url,
+                language="my",
+                original_title=original_title,
+                translated_title=translated_title,
+                original_content=original_content,
+                translated_content=translated_content,
+                translator_model=active_model,
+            ):
+                pages_saved_sqlite += 1
+            if pg_store is not None:
+                pg_page_saver = getattr(pg_store, "save_translated_page", None)
+                if callable(pg_page_saver):
+                    try:
+                        if pg_page_saver(
+                            url=canonical_url,
+                            language="my",
+                            original_title=original_title,
+                            translated_title=translated_title,
+                            original_content=original_content,
+                            translated_content=translated_content,
+                            translator_model=active_model,
+                        ):
+                            pages_saved_postgres += 1
+                    except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                        _emit(f"{label} PostgreSQL page save failed ({type(exc).__name__})")
+            return {
+                "original_content": original_content,
+                "translated_content": translated_content,
+                "first_original": paragraphs[0],
+                "first_burmese": next(
+                    (part for part in translated_paragraphs if part.strip()), ""
+                ),
+            }
+
+        # --- Pending queue first: articles the user requested from the website ---
+        pending_rows: list[dict[str, Any]] = []
+        pending_done_urls: list[str] = []
+        pending_failed = 0
+        pending_lister = getattr(storage, "list_pending_translations", None)
+        pending_items = (
+            pending_lister(limit=int(pending_limit), language="my")
+            if callable(pending_lister)
+            else []
+        )
+        pending_total = len(pending_items)
+        if pending_total:
+            _emit(
+                f"[Ollama Translate] Pending queue first: translating {pending_total} "
+                "user-requested article(s) from the website..."
+            )
+        for p_idx, pending in enumerate(pending_items, start=1):
+            label = f"[Pending {p_idx}/{pending_total}]"
+            raw_url = str(pending.get("url") or "").strip()
+            if not raw_url:
+                continue
+            try:
+                validated_url = _validate_source_page_url(raw_url)
+            except ValueError:
+                pending_failed += 1
+                pending_done_urls.append(_normal_url(raw_url))
+                _emit(f"{label} Invalid URL dropped from queue: {raw_url}")
+                continue
+            canonical_url = _normal_url(validated_url)
+            try:
+                cached_sqlite = storage.get_translated_page(canonical_url, "my")
+            except (sqlite3.Error, OSError):
+                cached_sqlite = None
+            cached_pg = None
+            if pg_store is not None:
+                pg_getter = getattr(pg_store, "get_translated_page", None)
+                if callable(pg_getter):
+                    try:
+                        cached_pg = pg_getter(canonical_url, "my")
+                    except (RuntimeError, OSError, ValueError, TypeError):
+                        cached_pg = None
+            if cached_sqlite is not None or cached_pg is not None:
+                pending_done_urls.append(canonical_url)
+                _emit(
+                    f"{label} Already translated (queue cleared): "
+                    f"{str(pending.get('original_title') or '') or canonical_url}"
+                )
+                continue
+            pending_title = str(pending.get("original_title") or "").strip()
+            translated_title = ""
+            if pending_title:
+                if cooldown_seconds > 0:
+                    await asyncio.sleep(cooldown_seconds)
+                _emit(f"{label} Translating title: {pending_title}")
+                try:
+                    translated_title = await translator(pending_title)
+                except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                    reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                    _emit(f"{label} Title skipped ({reason})")
+            page_data = None
+            if translate_source_pages:
+                _emit(f"{label} Fetching source text: {canonical_url}")
+                page_data = await _fetch_and_save_full_page(
+                    validated_url=validated_url,
+                    canonical_url=canonical_url,
+                    original_title=pending_title,
+                    translated_title=translated_title or pending_title,
+                    label=label,
+                )
+            if page_data is None and not translated_title:
+                pending_failed += 1
+                _emit(f"{label} Kept in queue for the next run: {pending_title or canonical_url}")
+                continue
+            translated_summary = ""
+            original_summary = ""
+            if page_data is not None:
+                translated_summary = page_data["first_burmese"]
+                original_summary = page_data["first_original"]
+                pending_done_urls.append(canonical_url)
+            pending_rows.append(
+                {
+                    "url": canonical_url,
+                    "original_title": pending_title,
+                    "translated_title": translated_title or pending_title,
+                    "original_summary": original_summary,
+                    "translated_summary": translated_summary,
+                    "source": str(pending.get("source") or ""),
+                    "category": str(pending.get("category") or ""),
+                    "published_at": str(pending.get("published_at") or now_iso),
+                    "provider": "Pending Queue",
+                    "translator_model": active_model,
+                    "translated_at": now_iso,
+                }
+            )
+
+        # --- Latest Taiwan news (skipped in --pending-only mode) ---
+        translated_rows: list[dict[str, Any]] = []
+        selected: list[Any] = []
+        total = 0
+        errors: list[str] = []
+        provider = "Pending Queue"
+        if not pending_only:
+            _emit("[Ollama Translate] Fetching latest Taiwan news...")
+            raw_articles, errors, provider = await service._fetch_articles(active_client)
+            selected = select_latest_articles(raw_articles, limit=max(1, int(limit)))
+            total = len(selected)
+            _emit(f"[Ollama Translate] Fetched {total} articles via {provider}")
 
         existing_news_by_url: dict[str, dict[str, Any]] = {}
         pg_news_urls: set[str] = set()
@@ -239,11 +448,7 @@ async def translate_and_save_latest_news(
                 except (RuntimeError, OSError, ValueError, TypeError):
                     pass
 
-        translated_rows: list[dict[str, Any]] = []
-        pages_saved_sqlite = 0
-        pages_saved_postgres = 0
         skipped_existing = 0
-        now_iso = datetime.now(UTC).isoformat()
         for idx, article in enumerate(selected, start=1):
             article_key = _normal_url(article.url)
             existing_row = None if force else existing_news_by_url.get(article_key)
@@ -370,86 +575,23 @@ async def translate_and_save_latest_news(
                     _emit(f"[{idx}/{total}] Summary OK ({sum_elapsed:.1f}s)")
 
             if translate_source_pages and article.url:
+                page_data = None
                 try:
                     validated_url = _validate_source_page_url(article.url)
                     canonical_url = _normal_url(validated_url)
                     _emit(f"[{idx}/{total}] Fetching source text: {canonical_url}")
-                    try:
-                        page_resp = await active_client.get(
-                            validated_url, follow_redirects=True, timeout=25.0
-                        )
-                    except (httpx.ConnectTimeout, httpx.ConnectError):
-                        if not validated_url.startswith("http://"):
-                            raise
-                        https_url = "https://" + validated_url[len("http://") :]
-                        page_resp = await active_client.get(
-                            https_url, follow_redirects=True, timeout=25.0
-                        )
-                    page_resp.raise_for_status()
-                    paragraphs = extract_source_page_paragraphs(page_resp.text)
-                except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
-                    paragraphs = []
-                    _emit(f"[{idx}/{total}] Source fetch skipped ({type(exc).__name__})")
-
-                if paragraphs:
-                    translated_paragraphs: list[str] = []
-                    translated_ok = 0
-                    p_total = len(paragraphs)
-                    for p_idx, paragraph in enumerate(paragraphs, start=1):
-                        if cooldown_seconds > 0:
-                            await asyncio.sleep(cooldown_seconds)
-                        p_started = time.monotonic()
-                        try:
-                            burmese_para = await translator(paragraph)
-                            translated_paragraphs.append(burmese_para)
-                            translated_ok += 1
-                            p_elapsed = time.monotonic() - p_started
-                            _emit(f"[{idx}/{total}] Source [{p_idx}/{p_total}] OK ({p_elapsed:.1f}s)")
-                        except (
-                            httpx.HTTPError,
-                            OSError,
-                            TimeoutError,
-                            ValueError,
-                            TypeError,
-                        ) as exc:
-                            translated_paragraphs.append(paragraph)
-                            _emit(
-                                f"[{idx}/{total}] Source [{p_idx}/{p_total}] skipped ({type(exc).__name__})"
-                            )
-                    if translated_ok > 0:
-                        original_content = "\n\n".join(paragraphs)
-                        translated_content = "\n\n".join(translated_paragraphs)
-                        if not translated_summary:
-                            translated_summary = translated_paragraphs[0]
-                            original_summary = original_summary or paragraphs[0]
-                        if storage.save_translated_page(
-                            url=canonical_url,
-                            language="my",
-                            original_title=article.original_title,
-                            translated_title=translated_title,
-                            original_content=original_content,
-                            translated_content=translated_content,
-                            translator_model=active_model,
-                        ):
-                            pages_saved_sqlite += 1
-                        if pg_store is not None:
-                            pg_page_saver = getattr(pg_store, "save_translated_page", None)
-                            if callable(pg_page_saver):
-                                try:
-                                    if pg_page_saver(
-                                        url=canonical_url,
-                                        language="my",
-                                        original_title=article.original_title,
-                                        translated_title=translated_title,
-                                        original_content=original_content,
-                                        translated_content=translated_content,
-                                        translator_model=active_model,
-                                    ):
-                                        pages_saved_postgres += 1
-                                except (RuntimeError, OSError, ValueError, TypeError) as exc:
-                                    _emit(
-                                        f"[{idx}/{total}] PostgreSQL page save failed ({type(exc).__name__})"
-                                    )
+                    page_data = await _fetch_and_save_full_page(
+                        validated_url=validated_url,
+                        canonical_url=canonical_url,
+                        original_title=article.original_title,
+                        translated_title=translated_title,
+                        label=f"[{idx}/{total}]",
+                    )
+                except ValueError:
+                    _emit(f"[{idx}/{total}] Source URL rejected")
+                if page_data is not None and not translated_summary:
+                    translated_summary = page_data["first_burmese"]
+                    original_summary = original_summary or page_data["first_original"]
 
             if cooldown_seconds > 0:
                 await asyncio.sleep(cooldown_seconds)
@@ -470,23 +612,32 @@ async def translate_and_save_latest_news(
                 }
             )
 
+        all_rows = pending_rows + translated_rows
         _emit(
-            f"[Ollama Translate] Saving {len(translated_rows)}/{total} translated articles to SQLite & PostgreSQL..."
+            f"[Ollama Translate] Saving {len(all_rows)}/{pending_total + total} translated articles to SQLite & PostgreSQL..."
         )
-        sqlite_saved = storage.save_ollama_news(translated_rows, language="my")
+        sqlite_saved = storage.save_ollama_news(all_rows, language="my")
         postgres_saved = 0
         postgres_error = ""
-        if pg_store is not None and translated_rows:
+        if pg_store is not None and all_rows:
             try:
-                postgres_saved = int(pg_store.save_ollama_news(translated_rows, language="my"))
+                postgres_saved = int(pg_store.save_ollama_news(all_rows, language="my"))
             except (RuntimeError, OSError, ValueError, TypeError) as exc:
                 postgres_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("PostgreSQL save failed (SQLite backup saved): %s", type(exc).__name__)
+        if pending_done_urls:
+            try:
+                storage.remove_pending_translations(pending_done_urls)
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("Pending queue cleanup failed: %s", type(exc).__name__)
 
         return {
             "model": active_model,
             "fetched": len(selected),
             "translated": len(translated_rows),
+            "pending_total": pending_total,
+            "pending_translated": len(pending_rows),
+            "pending_failed": pending_failed,
             "skipped_existing": skipped_existing,
             "sqlite_saved": sqlite_saved,
             "postgres_saved": postgres_saved,
@@ -571,6 +722,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Re-translate articles even if they are already saved in PostgreSQL/SQLite",
     )
     parser.add_argument(
+        "--pending-only",
+        action="store_true",
+        help="Translate only the user-requested pending queue (skip the latest news fetch)",
+    )
+    parser.add_argument(
         "--sqlite-path",
         default=str(ROOT_DIR / "instance" / "taiwan_daily.sqlite3"),
         help="SQLite backup database path",
@@ -595,12 +751,17 @@ def main(argv: list[str] | None = None) -> int:
             cooldown_seconds=args.cooldown,
             translate_source_pages=not args.titles_only,
             force=args.force,
+            pending_only=args.pending_only,
             news_service=service,
             sqlite_storage=storage,
             progress_callback=_print_progress,
         )
     )
     print(f"[Ollama Translate] Model: {report['model']}")
+    print(
+        f"[Ollama Translate] Pending Queue: {report['pending_total']} requested | "
+        f"Translated: {report['pending_translated']} | Failed: {report['pending_failed']}"
+    )
     print(
         f"[Ollama Translate] Fetched: {report['fetched']} | Translated: {report['translated']} "
         f"| Skipped Existing: {report['skipped_existing']} "

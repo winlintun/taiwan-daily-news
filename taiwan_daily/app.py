@@ -26,6 +26,10 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 class TranslatePageRequest(BaseModel):
     url: str
     title: str = ""
+    kind: str = "news"
+    source: str = ""
+    category: str = ""
+    published_at: str = ""
 
 
 def _hy_mt_auto_enabled() -> bool:
@@ -110,7 +114,13 @@ def create_app(
     async def translate_page(body: TranslatePageRequest) -> dict[str, Any] | JSONResponse:
         try:
             return await app.state.news_service.translate_source_page(
-                body.url, title=body.title
+                body.url,
+                title=body.title,
+                kind=body.kind,
+                source=body.source,
+                category=body.category,
+                published_at=body.published_at,
+                queue_if_untranslated=True,
             )
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})

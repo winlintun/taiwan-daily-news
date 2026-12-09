@@ -76,6 +76,19 @@ CREATE TABLE IF NOT EXISTS ollama_translated_news (
 );
 CREATE INDEX IF NOT EXISTS idx_ollama_translated_news_published
 ON ollama_translated_news(published_at DESC);
+CREATE TABLE IF NOT EXISTS pending_translations (
+    url TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'my',
+    kind TEXT NOT NULL DEFAULT 'news',
+    original_title TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL DEFAULT '',
+    requested_at TEXT NOT NULL,
+    PRIMARY KEY (url, language)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_translations_time
+ON pending_translations(requested_at);
 """
 
 POSTGRES_OLLAMA_SCHEMA = """
@@ -557,6 +570,82 @@ class SQLiteStorage:
             }
             for row in rows
         ]
+
+    def save_pending_translation(
+        self, item: Mapping[str, Any], language: str = "my"
+    ) -> bool:
+        """Queue an untranslated article for the manual Ollama CLI (INSERT OR IGNORE)."""
+        url = str(item.get("url") or "").strip()
+        if not url:
+            return False
+        self._ensure_schema()
+        now_iso = datetime.now(UTC).isoformat()
+        with sqlite3.connect(self.path, timeout=5.0) as connection:
+            before = connection.total_changes
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO pending_translations (
+                    url, language, kind, original_title, source, category,
+                    published_at, requested_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    url,
+                    language,
+                    str(item.get("kind") or "news"),
+                    str(item.get("original_title") or ""),
+                    str(item.get("source") or ""),
+                    str(item.get("category") or ""),
+                    str(item.get("published_at") or ""),
+                    now_iso,
+                ),
+            )
+            return (connection.total_changes - before) > 0
+
+    def list_pending_translations(
+        self, limit: int = 100, language: str = "my"
+    ) -> list[dict[str, Any]]:
+        """Return user-requested untranslated articles, oldest request first."""
+        if limit <= 0 or not self.path.exists():
+            return []
+        self._ensure_schema()
+        with sqlite3.connect(self.path, timeout=5.0) as connection:
+            rows = connection.execute(
+                """
+                SELECT url, kind, original_title, source, category, published_at, requested_at
+                FROM pending_translations
+                WHERE language = ?
+                ORDER BY requested_at ASC
+                LIMIT ?
+                """,
+                (language, int(limit)),
+            ).fetchall()
+        return [
+            {
+                "url": str(row[0]),
+                "kind": str(row[1] or "news"),
+                "original_title": str(row[2] or ""),
+                "source": str(row[3] or ""),
+                "category": str(row[4] or ""),
+                "published_at": str(row[5] or ""),
+                "requested_at": str(row[6] or ""),
+            }
+            for row in rows
+        ]
+
+    def remove_pending_translations(self, urls: list[str], language: str = "my") -> int:
+        """Remove queue entries after a successful translation."""
+        cleaned = [str(url or "").strip() for url in urls if str(url or "").strip()]
+        if not cleaned:
+            return 0
+        self._ensure_schema()
+        with sqlite3.connect(self.path, timeout=5.0) as connection:
+            before = connection.total_changes
+            connection.executemany(
+                "DELETE FROM pending_translations WHERE language = ? AND url = ?",
+                [(language, url) for url in cleaned],
+            )
+            return connection.total_changes - before
 
 
 def build_postgres_dsn(env: Mapping[str, str] | None = None) -> str | None:

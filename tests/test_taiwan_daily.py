@@ -165,7 +165,16 @@ class FakeNewsService:
         }
 
     async def translate_source_page(
-        self, url: str, *, title: str = ""
+        self,
+        url: str,
+        *,
+        title: str = "",
+        kind: str = "news",
+        source: str = "",
+        category: str = "",
+        published_at: str = "",
+        client: Any | None = None,
+        queue_if_untranslated: bool = False,
     ) -> dict[str, Any]:
         return {
             "url": url,
@@ -1036,10 +1045,10 @@ class LocalLlamaAndSourcePageTests(unittest.TestCase):
         async def exercise() -> None:
             with tempfile.TemporaryDirectory() as tmpdir:
                 storage = SQLiteStorage(Path(tmpdir) / "cache.sqlite3")
-                default_service = NewsService(storage=storage)
+                default_service = NewsService(storage=storage, postgres_store=False)
                 self.assertEqual(default_service.cache_seconds, 600)
 
-                short_service = NewsService(cache_seconds=0.05, storage=storage)
+                short_service = NewsService(cache_seconds=0.05, storage=storage, postgres_store=False)
                 fake_result = {
                     "articles": [],
                     "fetched_at": "2026-12-07T00:00:00+00:00",
@@ -1086,7 +1095,7 @@ class LocalLlamaAndSourcePageTests(unittest.TestCase):
                     "total": 1,
                     "stale": False,
                 }
-                service = NewsService(cache_seconds=600, storage=storage)
+                service = NewsService(cache_seconds=600, storage=storage, postgres_store=False)
                 service._fetch = AsyncMock(return_value=fake_result)  # type: ignore[method-assign]
 
                 first = await service.get_news()
@@ -1100,7 +1109,7 @@ class LocalLlamaAndSourcePageTests(unittest.TestCase):
 
                 # A new service instance (simulating server restart) within 10 minutes
                 # must reuse persistent SQLite cache without calling WorldNewsAPI
-                restarted = NewsService(cache_seconds=600, storage=storage)
+                restarted = NewsService(cache_seconds=600, storage=storage, postgres_store=False)
                 restarted._fetch = AsyncMock(return_value={"articles": [], "total": 0})  # type: ignore[method-assign]
                 from_disk = await restarted.get_news(force_refresh=True)
                 self.assertEqual(from_disk, fake_result)

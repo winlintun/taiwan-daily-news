@@ -222,7 +222,17 @@
           const resp = await fetch("/api/news/translate-page", {
             method: "POST",
             headers: { "Content-Type": "application/json", Accept: "application/json" },
-            body: JSON.stringify({ url: item.url, title: item.original_title || item.title }),
+            body: JSON.stringify({
+              url: item.url,
+              title: item.original_title || item.title,
+              kind: "school",
+              source: item.source || "",
+              category:
+                Array.isArray(item.topics) && item.topics.length
+                  ? `school:${item.topics[0]}`
+                  : "school:general",
+              published_at: item.date || "",
+            }),
           });
           const data = await resp.json();
           if (!resp.ok) {
