@@ -282,6 +282,51 @@ class OllamaNewsSyncTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_postgres_operational_error_falls_back_to_sqlite_instead_of_500(self) -> None:
+        from unittest.mock import patch
+
+        from taiwan_daily.storage import PostgresOllamaNewsStore
+
+        class FakePsycopgOperationalError(Exception):
+            """Mimics psycopg.OperationalError which inherits directly from Exception."""
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "fallback.sqlite3")
+                storage.save_ollama_news(
+                    [
+                        {
+                            "url": "https://example.com.tw/news/pg-fallback",
+                            "article_id": "tw-pg-fb",
+                            "original_title": "台灣新聞測試",
+                            "translated_title": "ထိုင်ဝမ် သတင်း စမ်းသပ်ချက်",
+                            "original_summary": "摘要內容",
+                            "translated_summary": "အကျဉ်းချုပ်",
+                            "source": "CNA",
+                            "category": "tech",
+                            "published_at": "2026-12-10T01:00:00+00:00",
+                            "provider": "WorldNewsAPI",
+                            "translator_model": "qwen3:8b",
+                        }
+                    ]
+                )
+                pg_store = PostgresOllamaNewsStore("postgresql://user:pass@homeserver:5432/my_news")
+                with patch.object(
+                    pg_store,
+                    "_connect",
+                    side_effect=FakePsycopgOperationalError(
+                        'could not translate host name "homeserver"'
+                    ),
+                ):
+                    service = NewsService(storage=storage, postgres_store=pg_store)
+                    payload = await service.get_news()
+
+                self.assertEqual(payload["total"], 1)
+                self.assertEqual(payload["articles"][0]["id"], "tw-pg-fb")
+                self.assertIn("SQLite", payload["provider"])
+
+        asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()

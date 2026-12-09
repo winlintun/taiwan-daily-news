@@ -552,7 +552,12 @@ def build_postgres_dsn(env: Mapping[str, str] | None = None) -> str | None:
     raw_url = (
         str(source.get("DATABASE_URL") or source.get("TAIWAN_DAILY_POSTGRES_URL") or "").strip()
     )
-    user = str(source.get("DATABASE_USER") or source.get("POSTGRES_USER") or "").strip()
+    user = str(
+        source.get("DATABASE_USER")
+        or source.get("DATABASE_USERNAME")
+        or source.get("POSTGRES_USER")
+        or ""
+    ).strip()
     password = str(
         source.get("DATABASE_PASSWORD") or source.get("POSTGRES_PASSWORD") or ""
     ).strip()
@@ -593,7 +598,12 @@ class PostgresOllamaNewsStore:
         for mod_name in ("psycopg", "psycopg2"):
             try:
                 driver = importlib.import_module(mod_name)
-                return driver.connect(self.dsn)
+                try:
+                    return driver.connect(self.dsn, connect_timeout=5)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"PostgreSQL connection failed ({type(exc).__name__})"
+                    ) from exc
             except ImportError:
                 continue
         raise RuntimeError(
@@ -606,13 +616,20 @@ class PostgresOllamaNewsStore:
         with self._lock:
             if self._ready:
                 return
-            with self._connect() as conn:
-                with conn.cursor() as cur:
-                    for stmt in POSTGRES_OLLAMA_SCHEMA.strip().split(";"):
-                        cleaned = stmt.strip()
-                        if cleaned:
-                            cur.execute(cleaned)
-                conn.commit()
+            try:
+                with self._connect() as conn:
+                    with conn.cursor() as cur:
+                        for stmt in POSTGRES_OLLAMA_SCHEMA.strip().split(";"):
+                            cleaned = stmt.strip()
+                            if cleaned:
+                                cur.execute(cleaned)
+                    conn.commit()
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                raise RuntimeError(
+                    f"PostgreSQL schema init failed ({type(exc).__name__})"
+                ) from exc
             self._ready = True
 
     def save_ollama_news(
@@ -660,10 +677,15 @@ class PostgresOllamaNewsStore:
             )
             for item in valid
         ]
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                cur.executemany(sql, rows)
-            conn.commit()
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.executemany(sql, rows)
+                conn.commit()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL write failed ({type(exc).__name__})") from exc
         return len(rows)
 
     def list_ollama_news(
@@ -672,20 +694,25 @@ class PostgresOllamaNewsStore:
         if limit <= 0:
             return []
         self._ensure_schema()
-        with self._connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT url, article_id, original_title, translated_title,
-                       original_summary, translated_summary, source, category,
-                       published_at, provider, translator_model, translated_at
-                FROM ollama_translated_news
-                WHERE language = %s
-                ORDER BY published_at DESC, translated_at DESC
-                LIMIT %s
-                """,
-                (language, int(limit)),
-            )
-            rows = cur.fetchall()
+        try:
+            with self._connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT url, article_id, original_title, translated_title,
+                           original_summary, translated_summary, source, category,
+                           published_at, provider, translator_model, translated_at
+                    FROM ollama_translated_news
+                    WHERE language = %s
+                    ORDER BY published_at DESC, translated_at DESC
+                    LIMIT %s
+                    """,
+                    (language, int(limit)),
+                )
+                rows = cur.fetchall()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL read failed ({type(exc).__name__})") from exc
         return [
             {
                 "id": str(row[1]),
