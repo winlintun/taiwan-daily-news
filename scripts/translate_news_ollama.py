@@ -77,8 +77,29 @@ def _ps_url(endpoint: str) -> str:
     return f"{cleaned}/api/ps"
 
 
+_PREFERRED_MODEL_TOKENS = (
+    "gemma4",
+    "gemma-4",
+    "translategemma",
+    "hy-mt",
+    "hunyuan-mt",
+    "qwen3",
+    "qwen2.5",
+)
+
+
+def _select_preferred_model(model_ids: list[str]) -> str | None:
+    if not model_ids:
+        return None
+    for token in _PREFERRED_MODEL_TOKENS:
+        for model_id in model_ids:
+            if token in model_id.lower():
+                return model_id
+    return model_ids[0]
+
+
 async def detect_ollama_model(client: httpx.AsyncClient, endpoint: str) -> str:
-    """Prefer currently loaded Ollama model via GET /api/ps, then fall back to GET /v1/models."""
+    """Prefer currently loaded Ollama model via GET /api/ps, then preferred /v1/models."""
     ps_candidates = [_ps_url(endpoint)]
     ollama_base = str(os.getenv("OLLAMA_BASE_URL") or "").strip()
     if ollama_base:
@@ -106,9 +127,14 @@ async def detect_ollama_model(client: httpx.AsyncClient, endpoint: str) -> str:
     payload = response.json()
     models = payload.get("data") if isinstance(payload, dict) else None
     if isinstance(models, list):
-        for entry in models:
-            if isinstance(entry, dict) and str(entry.get("id") or "").strip():
-                return str(entry["id"]).strip()
+        model_ids = [
+            str(entry["id"]).strip()
+            for entry in models
+            if isinstance(entry, dict) and str(entry.get("id") or "").strip()
+        ]
+        chosen = _select_preferred_model(model_ids)
+        if chosen:
+            return chosen
     raise RuntimeError(
         f"No active model found at {_models_url(endpoint)}. Start your Ollama model first."
     )

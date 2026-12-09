@@ -417,6 +417,27 @@ class OllamaNewsSyncTests(unittest.TestCase):
         self.assertEqual(payload.get("think"), False)
         self.assertEqual(payload.get("reasoning_effort"), "none")
 
+    def test_detect_ollama_model_prefers_gemma4_over_unrelated_first_model_when_ps_empty(
+        self,
+    ) -> None:
+        from scripts.translate_news_ollama import detect_ollama_model
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/api/ps"):
+                return httpx.Response(200, json={"models": []})
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": "inkling2-mini:latest"}, {"id": "gemma4:12b"}]},
+                )
+            return httpx.Response(404)
+
+        async def exercise() -> str:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                return await detect_ollama_model(client, "http://127.0.0.1:9931/v1")
+
+        self.assertEqual(asyncio.run(exercise()), "gemma4:12b")
+
 
 if __name__ == "__main__":
     unittest.main()
