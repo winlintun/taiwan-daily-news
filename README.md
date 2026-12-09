@@ -34,9 +34,10 @@ Runtime state — memory `*.json`/`*.lock` files, logs, and CLI tooling state su
 - **Core Rule:** `PERSONAL_PROFILE.yaml` မဖြည့်ဘဲ / `guardrail_gate.check()` မအောင်မြင်ဘဲ ကုဒ်အသစ် မရေးရပါ။
 - **5 Habit Guardrails:** WIP Limit = 1, Task Tagging (`DIY/BUY/AGENT/DELEGATE`), Time-box 2h + DoD, Code Style/Linter, Shiny Object 7-day Cooldown (`ideas/parking_lot.md`).
 
-## Taiwan Daily Reading (Ubuntu Docker Dev + Cloudflare Tunnel)
+## Taiwan Daily Reading (Ubuntu Docker Dev + PostgreSQL + Manual Ollama)
 ```bash
-docker compose up -d --build                     # Start dev container (127.0.0.1:8000)
+docker compose up -d --build                     # Start website container (127.0.0.1:8000, hy-mt auto disabled)
 curl http://127.0.0.1:8000/health                # Health check
+.venv/bin/python scripts/translate_news_ollama.py # Manually translate latest 10 news via local Ollama -> PostgreSQL + SQLite backup
 ```
 Expose securely via **Cloudflare Tunnel → Add Route** pointing to `http://127.0.0.1:8000`. Full details in [taiwan_daily/README.md](taiwan_daily/README.md).

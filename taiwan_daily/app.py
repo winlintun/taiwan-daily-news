@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,11 @@ class TranslatePageRequest(BaseModel):
     title: str = ""
 
 
+def _hy_mt_auto_enabled() -> bool:
+    raw = os.getenv("TAIWAN_DAILY_ENABLE_HY_MT_AUTO", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
 def create_app(
     news_service: Any | None = None,
     weather_service: Any | None = None,
@@ -41,17 +47,20 @@ def create_app(
 
     @app.get("/", include_in_schema=False)
     async def dashboard() -> FileResponse:
-        app.state.llama_manager.ensure_running_soon()
+        if _hy_mt_auto_enabled():
+            app.state.llama_manager.ensure_running_soon()
         return FileResponse(STATIC_DIR / "index.html")
 
     @app.get("/translated", include_in_schema=False)
     async def translated_page() -> FileResponse:
-        app.state.llama_manager.ensure_running_soon()
+        if _hy_mt_auto_enabled():
+            app.state.llama_manager.ensure_running_soon()
         return FileResponse(STATIC_DIR / "translated.html")
 
     @app.get("/school", include_in_schema=False)
     async def school_page() -> FileResponse:
-        app.state.llama_manager.ensure_running_soon()
+        if _hy_mt_auto_enabled():
+            app.state.llama_manager.ensure_running_soon()
         return FileResponse(STATIC_DIR / "school.html")
 
     @app.get("/api/llama/status", response_model=None)

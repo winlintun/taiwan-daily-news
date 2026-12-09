@@ -175,6 +175,27 @@ class SQLiteStorageTests(unittest.TestCase):
             self.assertEqual(posts[0]["url"], finished.url)
             self.assertTrue(posts[0]["has_full_page"])
 
+    def test_feed_cache_persists_and_expires_by_ttl(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = SQLiteStorage(Path(tmp) / "news.sqlite3")
+            payload = {"articles": [{"id": "1"}], "total": 1}
+            now = time.time()
+            storage.save_feed_cache("world_news", payload, fetched_at_epoch=now)
+
+            hit = storage.get_feed_cache("world_news", max_age_seconds=600)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            cached_payload, remaining = hit
+            self.assertEqual(cached_payload, payload)
+            self.assertGreater(remaining, 0)
+            self.assertLessEqual(remaining, 600)
+
+            storage.save_feed_cache("world_news", payload, fetched_at_epoch=now - 605)
+            expired = storage.get_feed_cache("world_news", max_age_seconds=600)
+            self.assertIsNone(expired)
+
 
 if __name__ == "__main__":
     unittest.main()

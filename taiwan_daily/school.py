@@ -398,7 +398,7 @@ class SchoolNewsService:
 
     def __init__(
         self,
-        cache_seconds: float = 600,
+        cache_seconds: float = 86400,
         storage: ArticleStorage | None = None,
     ) -> None:
         load_dotenv_file(Path(__file__).resolve().parents[1] / ".env")
@@ -467,15 +467,47 @@ class SchoolNewsService:
             "model": self._auto_translate_progress.get("model"),
         }
 
+    def _load_persistent_cache(self) -> tuple[dict[str, Any], float] | None:
+        if self.cache_seconds <= 0:
+            return None
+        getter = getattr(self.storage, "get_feed_cache", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter("school_news", self.cache_seconds)
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            logger.warning("Persistent school cache read failed: %s", type(exc).__name__)
+            return None
+
+    def _save_persistent_cache(self, result: dict[str, Any]) -> None:
+        if self.cache_seconds <= 0:
+            return
+        saver = getattr(self.storage, "save_feed_cache", None)
+        if not callable(saver):
+            return
+        try:
+            saver("school_news", result)
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            logger.warning("Persistent school cache write failed: %s", type(exc).__name__)
+
     async def get_school_news(self, force_refresh: bool = False) -> dict[str, Any]:
-        if not force_refresh and self._cached and time.monotonic() < self._expires_at:
+        del force_refresh  # Cooldown (1 day) is strictly enforced even on page reload/refresh.
+        if self._cached is not None and time.monotonic() < self._expires_at:
             return self._cached
         async with self._lock:
-            if not force_refresh and self._cached and time.monotonic() < self._expires_at:
+            if self._cached is not None and time.monotonic() < self._expires_at:
                 return self._cached
+            persisted = self._load_persistent_cache()
+            if persisted is not None:
+                payload, remaining = persisted
+                self._cached = payload
+                self._expires_at = time.monotonic() + remaining
+                self._schedule_cache_cleanup()
+                return payload
             result = await self._fetch()
             self._cached = result
             self._expires_at = time.monotonic() + self.cache_seconds
+            self._save_persistent_cache(result)
             self._schedule_cache_cleanup()
             return result
 
@@ -654,7 +686,15 @@ class SchoolNewsService:
                 endpoint=self.llama_endpoint,
                 model=self.llama_model,
             )
-            hy_mt3_running = await local_llama.is_model_running(self.auto_translate_model)
+            hy_mt_enabled = (
+                os.getenv("TAIWAN_DAILY_ENABLE_HY_MT_AUTO", "true").strip().lower()
+                not in {"0", "false", "no", "off"}
+            )
+            hy_mt3_running = (
+                await local_llama.is_model_running(self.auto_translate_model)
+                if hy_mt_enabled
+                else False
+            )
             providers: list[Callable[[str], Awaitable[str]]] = [
                 GeminiTranslator(
                     active_client,

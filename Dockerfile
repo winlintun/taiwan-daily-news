@@ -4,7 +4,8 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    TZ=Asia/Taipei
+    TZ=Asia/Taipei \
+    TAIWAN_DAILY_ENABLE_HY_MT_AUTO=false
 
 WORKDIR /app
 
@@ -22,6 +23,7 @@ RUN pip install --upgrade pip \
 
 COPY harness /app/harness
 COPY taiwan_daily /app/taiwan_daily
+COPY scripts /app/scripts
 
 RUN mkdir -p /app/instance \
     && chown -R appuser:appuser /app

@@ -1,0 +1,211 @@
+"""TDD tests for ollama_translated_news table, PostgreSQL DSN builder, and manual Ollama CLI."""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import httpx
+
+from taiwan_daily.news import Article, NewsService
+from taiwan_daily.storage import SQLiteStorage, build_postgres_dsn
+
+
+class OllamaNewsSyncTests(unittest.TestCase):
+    def test_sqlite_ollama_translated_news_table_saves_and_lists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = SQLiteStorage(Path(tmpdir) / "backup.sqlite3")
+            saved = storage.save_ollama_news(
+                [
+                    {
+                        "url": "https://example.com.tw/news/1",
+                        "article_id": "tw-1",
+                        "original_title": "台灣科技新突破",
+                        "translated_title": "ထိုင်ဝမ် နည်းပညာ အောင်မြင်မှုအသစ်",
+                        "original_summary": "台灣半導體產業創下新高。",
+                        "translated_summary": "ထိုင်ဝမ် တစ်ပိုင်းလျှပ်ကူးပစ္စည်း လုပ်ငန်း စံချိန်သစ်တင်သည်။",
+                        "source": "CNA",
+                        "category": "tech",
+                        "published_at": "2026-12-10T00:00:00+00:00",
+                        "provider": "WorldNewsAPI",
+                        "translator_model": "qwen2.5:7b",
+                    }
+                ]
+            )
+            self.assertEqual(saved, 1)
+
+            rows = storage.list_ollama_news(limit=10)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["id"], "tw-1")
+            self.assertEqual(rows[0]["title"], "ထိုင်ဝမ် နည်းပညာ အောင်မြင်မှုအသစ်")
+            self.assertEqual(rows[0]["translator_model"], "qwen2.5:7b")
+            self.assertTrue(rows[0]["translated"])
+
+    def test_build_postgres_dsn_supports_url_and_separate_credentials(self) -> None:
+        self.assertIsNone(build_postgres_dsn({}))
+
+        full = build_postgres_dsn(
+            {"DATABASE_URL": "postgresql://alice:secret@192.168.1.50:5432/taiwan_news"}
+        )
+        self.assertEqual(full, "postgresql://alice:secret@192.168.1.50:5432/taiwan_news")
+
+        combined = build_postgres_dsn(
+            {
+                "DATABASE_URL": "postgresql://192.168.1.50:5432/taiwan_news",
+                "DATABASE_USER": "newsuser",
+                "DATABASE_PASSWORD": "p@ss/word",
+            }
+        )
+        self.assertEqual(
+            combined, "postgresql://newsuser:p%40ss%2Fword@192.168.1.50:5432/taiwan_news"
+        )
+
+    def test_news_service_serves_saved_ollama_translated_news_on_website(self) -> None:
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "site.sqlite3")
+                storage.save_ollama_news(
+                    [
+                        {
+                            "url": "https://example.com.tw/news/10",
+                            "article_id": "tw-10",
+                            "original_title": "台中捷運延伸計畫",
+                            "translated_title": "ထိုင်ချုံး မြေအောက်ရထား တိုးချဲ့စီမံကိန်း",
+                            "original_summary": "市政府宣布新進度。",
+                            "translated_summary": "မြို့တော်အစိုးရက တိုးတက်မှုအသစ် ကြေညာသည်။",
+                            "source": "UDN",
+                            "category": "local",
+                            "published_at": "2026-12-10T01:00:00+00:00",
+                            "provider": "WorldNewsAPI",
+                            "translator_model": "qwen2.5:7b",
+                        }
+                    ]
+                )
+                service = NewsService(storage=storage)
+                service._fetch = AsyncMock(side_effect=AssertionError("Should read saved DB"))  # type: ignore[method-assign]
+
+                payload = await service.get_news()
+                self.assertEqual(payload["total"], 1)
+                self.assertEqual(
+                    payload["articles"][0]["title"],
+                    "ထိုင်ချုံး မြေအောက်ရထား တိုးချဲ့စီမံကိန်း",
+                )
+                self.assertIn("Ollama", payload["provider"])
+
+        asyncio.run(exercise())
+
+    def test_manual_ollama_cli_translates_and_saves_to_sqlite_and_postgres(self) -> None:
+        from scripts.translate_news_ollama import translate_and_save_latest_news
+
+        class FakePostgresStore:
+            def __init__(self) -> None:
+                self.saved_items: list[dict[str, object]] = []
+
+            def save_ollama_news(
+                self, items: list[dict[str, object]], language: str = "my"
+            ) -> int:
+                del language
+                self.saved_items.extend(items)
+                return len(items)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(200, json={"data": [{"id": "qwen2.5:7b"}]})
+            if request.url.path.endswith("/v1/chat/completions"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {"message": {"content": "ထိုင်ဝမ် နေ့စဉ်သတင်း မြန်မာဘာသာပြန်"}}
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "cli_backup.sqlite3")
+                pg_store = FakePostgresStore()
+                sample_articles = [
+                    Article(
+                        id="tw-cli-1",
+                        title="台灣今日焦點新聞",
+                        original_title="台灣今日焦點新聞",
+                        summary="今日重點摘要內容。",
+                        original_summary="今日重點摘要內容。",
+                        url="https://example.com.tw/cli-1",
+                        source="CNA",
+                        source_url="https://example.com.tw",
+                        category="general",
+                        category_label="အထွေထွေ",
+                        published_at=datetime(2026, 12, 10, 0, 0, tzinfo=UTC),
+                    )
+                ]
+                service = NewsService(storage=storage)
+                service._fetch_articles = AsyncMock(  # type: ignore[method-assign]
+                    return_value=(sample_articles, [], "WorldNewsAPI")
+                )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    report = await translate_and_save_latest_news(
+                        endpoint="http://127.0.0.1:9931/v1",
+                        model=None,
+                        limit=10,
+                        news_service=service,
+                        sqlite_storage=storage,
+                        postgres_store=pg_store,
+                        client=client,
+                    )
+
+                self.assertEqual(report["model"], "qwen2.5:7b")
+                self.assertEqual(report["sqlite_saved"], 1)
+                self.assertEqual(report["postgres_saved"], 1)
+                self.assertEqual(len(storage.list_ollama_news(limit=10)), 1)
+                self.assertEqual(len(pg_store.saved_items), 1)
+
+        asyncio.run(exercise())
+
+    def test_hy_mt_auto_disabled_skips_llama_manager_on_page_routes(self) -> None:
+        import os
+        from unittest.mock import MagicMock, patch
+
+        from fastapi.testclient import TestClient
+
+        from taiwan_daily.app import create_app
+
+        fake_llama = MagicMock()
+        fake_llama.get_status.return_value = {
+            "running": False,
+            "pid": None,
+            "remaining_seconds": 0,
+            "duration_seconds": 3600,
+            "configured": False,
+        }
+        with patch.dict(os.environ, {"TAIWAN_DAILY_ENABLE_HY_MT_AUTO": "false"}):
+            client = TestClient(create_app(llama_manager=fake_llama))
+            self.assertEqual(client.get("/").status_code, 200)
+            self.assertEqual(client.get("/translated").status_code, 200)
+            self.assertEqual(client.get("/school").status_code, 200)
+            fake_llama.ensure_running_soon.assert_not_called()
+
+    def test_ollama_cli_supports_sagar_openai_env_vars_and_bearer_header(self) -> None:
+        from scripts.translate_news_ollama import resolve_ollama_config
+
+        cfg = resolve_ollama_config(
+            {
+                "OPENAI_BASE_URL": "http://127.0.0.1:9931/v1",
+                "OPENAI_API_KEY": "ollama",
+                "OPENAI_MODEL": "qwen3:8b",
+            }
+        )
+        self.assertEqual(cfg["endpoint"], "http://127.0.0.1:9931/v1")
+        self.assertEqual(cfg["api_key"], "ollama")
+        self.assertEqual(cfg["model"], "qwen3:8b")
+
+
+if __name__ == "__main__":
+    unittest.main()

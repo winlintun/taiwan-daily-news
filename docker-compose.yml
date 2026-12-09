@@ -11,14 +11,15 @@ services:
     env_file:
       - .env
     environment:
-      # Reach host Ubuntu llama-server (port 9931) from inside the container
-      TAIWAN_DAILY_LLAMA_ENDPOINT: ${TAIWAN_DAILY_LLAMA_ENDPOINT:-http://host.docker.internal:9931/v1/chat/completions}
+      # Disable legacy hy-mt-page-translator auto-start; use manual Ollama + PostgreSQL/SQLite DB
+      TAIWAN_DAILY_ENABLE_HY_MT_AUTO: "false"
       TZ: Asia/Taipei
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./taiwan_daily:/app/taiwan_daily
       - ./harness:/app/harness
+      - ./scripts:/app/scripts
       - ./instance:/app/instance
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]

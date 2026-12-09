@@ -463,7 +463,7 @@ class SchoolApiTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmpdir:
                 storage = SQLiteStorage(Path(tmpdir) / "school_auto.sqlite3")
                 default_service = SchoolNewsService(storage=storage)
-                self.assertEqual(default_service.cache_seconds, 600)
+                self.assertEqual(default_service.cache_seconds, 86400)
 
                 async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                     payload = await default_service._fetch(client=client)
@@ -498,6 +498,40 @@ class SchoolApiTests(unittest.TestCase):
         school_js = client.get("/static/school.js")
         self.assertIn("translation-loader", school_js.text)
         self.assertIn("/api/school/translate-status", school_js.text)
+
+    def test_school_service_fetches_once_per_day_even_on_reload_or_restart(self) -> None:
+        from unittest.mock import AsyncMock
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "school_daily.sqlite3")
+                fake_payload = {
+                    "announcements": [{"id": "nutc-1", "title": "ကျောင်းကြေညာချက်"}],
+                    "total": 1,
+                    "fetched_at": "2026-12-09T00:00:00+00:00",
+                    "errors": [],
+                }
+                service = SchoolNewsService(storage=storage)
+                self.assertEqual(service.cache_seconds, 86400)
+                service._fetch = AsyncMock(return_value=fake_payload)  # type: ignore[method-assign]
+
+                first = await service.get_school_news()
+                self.assertEqual(first, fake_payload)
+                self.assertEqual(service._fetch.await_count, 1)
+
+                # Reload / force_refresh within 1 day must NOT re-fetch school websites
+                reloaded = await service.get_school_news(force_refresh=True)
+                self.assertEqual(reloaded, fake_payload)
+                self.assertEqual(service._fetch.await_count, 1)
+
+                # New service instance (restart) within 1 day must reuse SQLite cache
+                restarted = SchoolNewsService(storage=storage)
+                restarted._fetch = AsyncMock(return_value={"announcements": [], "total": 0})  # type: ignore[method-assign]
+                from_disk = await restarted.get_school_news(force_refresh=True)
+                self.assertEqual(from_disk, fake_payload)
+                self.assertEqual(restarted._fetch.await_count, 0)
+
+        asyncio.run(exercise())
 
 
 if __name__ == "__main__":

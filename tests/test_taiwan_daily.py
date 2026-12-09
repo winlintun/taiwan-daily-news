@@ -1067,6 +1067,47 @@ class LocalLlamaAndSourcePageTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_news_service_blocks_reload_and_restart_within_ten_minutes(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+
+        from taiwan_daily.news import NewsService
+        from taiwan_daily.storage import SQLiteStorage
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "news_cooldown.sqlite3")
+                fake_result = {
+                    "articles": [{"id": "tw-1", "title": "ထိုင်ဝမ်သတင်း"}],
+                    "fetched_at": "2026-12-09T00:00:00+00:00",
+                    "errors": [],
+                    "total": 1,
+                    "stale": False,
+                }
+                service = NewsService(cache_seconds=600, storage=storage)
+                service._fetch = AsyncMock(return_value=fake_result)  # type: ignore[method-assign]
+
+                first = await service.get_news()
+                self.assertEqual(first, fake_result)
+                self.assertEqual(service._fetch.await_count, 1)
+
+                # Even force_refresh / reload within 10 minutes must NOT re-fetch WorldNewsAPI
+                reloaded = await service.get_news(force_refresh=True)
+                self.assertEqual(reloaded, fake_result)
+                self.assertEqual(service._fetch.await_count, 1)
+
+                # A new service instance (simulating server restart) within 10 minutes
+                # must reuse persistent SQLite cache without calling WorldNewsAPI
+                restarted = NewsService(cache_seconds=600, storage=storage)
+                restarted._fetch = AsyncMock(return_value={"articles": [], "total": 0})  # type: ignore[method-assign]
+                from_disk = await restarted.get_news(force_refresh=True)
+                self.assertEqual(from_disk, fake_result)
+                self.assertEqual(restarted._fetch.await_count, 0)
+
+        asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()

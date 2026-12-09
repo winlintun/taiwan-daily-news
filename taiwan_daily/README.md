@@ -5,9 +5,10 @@ A personal, Burmese-language daily reading website for Taiwan news and weather i
 ## Features
 
 - Ten newest deduplicated stories from six Taiwan external news queries (technology, media, government, music, AI, cybersecurity) plus `student` announcements sourced **exclusively** from **國立臺中科技大學 (NUTC)**. WorldNewsAPI is primary with sequential pacing, HTTP `429` retry, early stop on `401`/`402`/`403`, and automatic per-category Google News RSS fallback.
-- **10-Minute Auto-Cleaning Cache (`快取自動清除`):** Fetched news and school responses are cached in memory for **10 minutes (`600s`)** and automatically cleared by a background timer once the 10-minute TTL expires (without deleting saved SQLite translations).
-- **Translation Animations (`翻譯動畫`):** Spinner + shimmer skeleton loading animations appear during initial fetch, manual full-page translation, and background auto-translation (live status via `GET /api/news/translate-status` and `GET /api/school/translate-status`).
-- **On-Demand 1-Hour `llama-server` Lifecycle (`定時啟停管理`):** `LlamaServerManager` (`taiwan_daily/llama_manager.py`) automatically starts `llama-server` (`TAIWAN_DAILY_LLAMA_START_CMD`) when a user opens `/`, `/school`, or `/translated`, keeps it running for **1 hour (`3600s`)**, shuts it down automatically after 1 hour, and restarts it with a fresh 1-hour timer when the user opens a page again (`GET /api/llama/status`).
+- **Strict Cooldown Caching (`快取冷卻鎖定`):** WorldNewsAPI is strictly locked to **10 minutes (`600s`)** and NUTC School News is strictly locked to **1 day (`86400s`)** using both in-memory cache and persistent SQLite `feed_cache`, so page reloads, refresh clicks, or server restarts never exceed the cooldown.
+- **Manual Local Ollama + PostgreSQL / SQLite Backup (`本地 Ollama 手動翻譯與資料庫同步`):** Run your local Ollama server (e.g. `sagar_ollama_server.sh` at `http://127.0.0.1:9931/v1`) and execute `.venv/bin/python scripts/translate_news_ollama.py` to translate the latest 10 Taiwan news stories into Burmese and save them to the **`ollama_translated_news`** table in **PostgreSQL** (`DATABASE_URL`, `DATABASE_USER`, `DATABASE_PASSWORD`) and **SQLite backup** (`instance/taiwan_daily.sqlite3`). The website serves saved `ollama_translated_news` automatically (PostgreSQL first, SQLite backup fallback).
+- **Translation Animations (`翻譯動畫`):** Spinner + shimmer skeleton loading animations appear during initial fetch and manual full-page translation (live status via `GET /api/news/translate-status` and `GET /api/school/translate-status`).
+- **Legacy `hy-mt-page-translator` Disabled in Docker (`停用舊版 hy-mt 自動服務`):** `Dockerfile` and `docker-compose.yml` set `TAIWAN_DAILY_ENABLE_HY_MT_AUTO=false` so the home Linux server container never spawns `llama-server` or `hy-mt` auto-translation on page load.
 - Traditional Chinese headlines, summaries, and full source pages translated into Burmese:
   - **Primary (Auto-Translate):** Local `llama-server` (`LocalLlamaTranslator`, ported from `winlintun/my-news-reader`) at `http://127.0.0.1:9931/v1/chat/completions` with `/v1/models` health detection. When **`Hy-MT3-1.8B-Q8_0.gguf`** is running, all fetched news and school posts are automatically translated (both title/summary and full source pages in the background) and saved to SQLite (`INSERT OR IGNORE`). When not running, `LocalLlamaTranslator` is skipped immediately and the default fallback chain is used.
   - **Fallback 1:** `gemini-3.1-flash-lite` through the Gemini API.
@@ -41,14 +42,15 @@ WORLD_NEWS_API_KEY=your_worldnewsapi_key_here
 WEAHTER_API_KEY=your_weatherapi_key_here
 ```
 
-Optional local `llama-server` and Gemini model overrides:
+Optional PostgreSQL (`PostgreSQL 資料庫`) and local Ollama overrides in `.env`:
 
 ```dotenv
-TAIWAN_DAILY_LLAMA_ENDPOINT=http://127.0.0.1:9931/v1/chat/completions
-TAIWAN_DAILY_LLAMA_MODEL=Hy-MT3-1.8B
-TAIWAN_DAILY_AUTO_TRANSLATE_MODEL=Hy-MT3-1.8B-Q8_0.gguf
-TAIWAN_DAILY_LLAMA_START_CMD=/path/to/run-llama.sh
-TAIWAN_DAILY_LLAMA_RUN_SECONDS=3600
+DATABASE_URL=postgresql://<home-linux-server-ip>:5432/<db_name>
+DATABASE_USER=<your_username>
+DATABASE_PASSWORD=<your_password>
+OPENAI_BASE_URL=http://127.0.0.1:9931/v1
+OPENAI_API_KEY=ollama
+TAIWAN_DAILY_ENABLE_HY_MT_AUTO=false
 TAIWAN_DAILY_GEMINI_MODEL=gemini-3.1-flash-lite
 ```
 
@@ -95,9 +97,19 @@ curl http://127.0.0.1:8000/health
      - **Service Type:** `HTTP`
      - **URL:** `127.0.0.1:8000`
    - `uvicorn` runs with `--proxy-headers --forwarded-allow-ips=*` to respect Cloudflare Tunnel proxy headers.
-   - To reach a host-running `llama-server` (port `9931`) from inside Docker, `docker-compose.yml` configures `host.docker.internal:host-gateway` and sets `TAIWAN_DAILY_LLAMA_ENDPOINT=http://host.docker.internal:9931/v1/chat/completions` by default.
+   - `docker-compose.yml` sets `TAIWAN_DAILY_ENABLE_HY_MT_AUTO: "false"`, includes `psycopg[binary]` for connecting to your existing PostgreSQL database (`host.docker.internal:host-gateway` is enabled for host PostgreSQL), and mounts `./scripts:/app/scripts` + `./instance:/app/instance`.
 
-5. Stop the container when finished:
+5. **Manually Translate Latest News on Local Machine (with Ollama):**
+
+```bash
+# Terminal 1: Start local Ollama server (http://127.0.0.1:9931/v1)
+/home/winlintun/Desktop/sagar_local_server/sagar_ollama_server.sh
+
+# Terminal 2: Translate latest 10 news & save to PostgreSQL + SQLite backup
+.venv/bin/python scripts/translate_news_ollama.py
+```
+
+6. Stop the container when finished:
 
 ```bash
 docker compose down

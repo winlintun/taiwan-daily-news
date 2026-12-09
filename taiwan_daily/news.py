@@ -30,7 +30,12 @@ from taiwan_daily.local_translator import (
     DEFAULT_LLAMA_MODEL,
     LocalLlamaTranslator,
 )
-from taiwan_daily.storage import ArticleStorage, SQLiteStorage
+from taiwan_daily.storage import (
+    ArticleStorage,
+    PostgresOllamaNewsStore,
+    SQLiteStorage,
+    build_postgres_dsn,
+)
 
 logger = logging.getLogger(__name__)
 GOOGLE_NEWS_URL = "https://news.google.com/rss/search"
@@ -526,6 +531,7 @@ class NewsService:
         self,
         cache_seconds: float = 600,
         storage: ArticleStorage | None = None,
+        postgres_store: Any | None = None,
     ) -> None:
         load_dotenv_file(Path(__file__).resolve().parents[1] / ".env")
         self.cache_seconds = cache_seconds
@@ -541,6 +547,11 @@ class NewsService:
         self.storage = storage or SQLiteStorage(
             Path(__file__).resolve().parents[1] / "instance" / "taiwan_daily.sqlite3"
         )
+        if postgres_store is not None:
+            self.postgres_store: Any | None = postgres_store
+        else:
+            pg_dsn = build_postgres_dsn()
+            self.postgres_store = PostgresOllamaNewsStore(pg_dsn) if pg_dsn else None
         self._cached: dict[str, Any] | None = None
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
@@ -617,12 +628,101 @@ class NewsService:
             providers.insert(0, active_llama)
         return FallbackTranslator(providers), active_llama
 
+    def _load_persistent_cache(self) -> tuple[dict[str, Any], float] | None:
+        if self.cache_seconds <= 0:
+            return None
+        getter = getattr(self.storage, "get_feed_cache", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter("world_news", self.cache_seconds)
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            logger.warning("Persistent news cache read failed: %s", type(exc).__name__)
+            return None
+
+    def _save_persistent_cache(self, result: dict[str, Any]) -> None:
+        if self.cache_seconds <= 0:
+            return
+        saver = getattr(self.storage, "save_feed_cache", None)
+        if not callable(saver):
+            return
+        try:
+            saver("world_news", result)
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            logger.warning("Persistent news cache write failed: %s", type(exc).__name__)
+
+    def _load_ollama_db_news(self, limit: int = 10) -> dict[str, Any] | None:
+        """Read saved Ollama-translated news from PostgreSQL first, then SQLite backup."""
+        articles: list[dict[str, Any]] = []
+        backend_label = ""
+        if self.postgres_store is not None:
+            pg_lister = getattr(self.postgres_store, "list_ollama_news", None)
+            if callable(pg_lister):
+                try:
+                    articles = pg_lister(limit=limit, language="my")
+                    if articles:
+                        backend_label = "PostgreSQL"
+                except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                    logger.warning(
+                        "PostgreSQL ollama_translated_news read failed, using SQLite backup: %s",
+                        type(exc).__name__,
+                    )
+        if not articles:
+            sqlite_lister = getattr(self.storage, "list_ollama_news", None)
+            if callable(sqlite_lister):
+                try:
+                    articles = sqlite_lister(limit=limit, language="my")
+                    if articles:
+                        backend_label = f"{self.storage.backend_name} Backup"
+                except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+                    logger.warning(
+                        "SQLite ollama_translated_news read failed: %s", type(exc).__name__
+                    )
+        if not articles:
+            return None
+        try:
+            saved_pages = self.storage.has_translated_pages(
+                [_normal_url(str(item.get("url") or "")) for item in articles], "my"
+            )
+        except (sqlite3.Error, OSError):
+            saved_pages = set()
+        for item in articles:
+            item["has_saved_page"] = _normal_url(str(item.get("url") or "")) in saved_pages
+        latest_ts = str(articles[0].get("translated_at") or datetime.now(UTC).isoformat())
+        return {
+            "articles": articles,
+            "fetched_at": latest_ts,
+            "errors": [],
+            "provider": f"Ollama DB ({backend_label})",
+            "storage": {"backend": backend_label, "cached_count": len(articles), "stored_count": 0},
+            "auto_translate": {
+                "active": False,
+                "model": articles[0].get("translator_model") or None,
+            },
+            "total": len(articles),
+            "stale": False,
+        }
+
     async def get_news(self, force_refresh: bool = False) -> dict[str, Any]:
-        if not force_refresh and self._cached and time.monotonic() < self._expires_at:
+        del force_refresh  # Cooldown (10 min) is strictly enforced even on page reload/refresh.
+        if self._cached is not None and time.monotonic() < self._expires_at:
             return self._cached
         async with self._lock:
-            if not force_refresh and self._cached and time.monotonic() < self._expires_at:
+            if self._cached is not None and time.monotonic() < self._expires_at:
                 return self._cached
+            saved_ollama = self._load_ollama_db_news(limit=10)
+            if saved_ollama is not None:
+                self._cached = saved_ollama
+                self._expires_at = time.monotonic() + self.cache_seconds
+                self._schedule_cache_cleanup()
+                return saved_ollama
+            persisted = self._load_persistent_cache()
+            if persisted is not None:
+                payload, remaining = persisted
+                self._cached = payload
+                self._expires_at = time.monotonic() + remaining
+                self._schedule_cache_cleanup()
+                return payload
             try:
                 result = await self._fetch()
             except httpx.HTTPError:
@@ -642,6 +742,7 @@ class NewsService:
                 }
             self._cached = result
             self._expires_at = time.monotonic() + self.cache_seconds
+            self._save_persistent_cache(result)
             self._schedule_cache_cleanup()
             return result
 
@@ -1066,7 +1167,15 @@ class NewsService:
                 endpoint=self.llama_endpoint,
                 model=self.llama_model,
             )
-            hy_mt3_running = await local_llama.is_model_running(self.auto_translate_model)
+            hy_mt_enabled = (
+                os.getenv("TAIWAN_DAILY_ENABLE_HY_MT_AUTO", "true").strip().lower()
+                not in {"0", "false", "no", "off"}
+            )
+            hy_mt3_running = (
+                await local_llama.is_model_running(self.auto_translate_model)
+                if hy_mt_enabled
+                else False
+            )
             translator, _active_llama = self._build_translator(
                 active_client,
                 include_local=hy_mt3_running,

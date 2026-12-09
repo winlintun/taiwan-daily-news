@@ -40,6 +40,21 @@ class DockerDevSetupTests(unittest.TestCase):
         self.assertIn("defusedxml", reqs)
         self.assertIn("fastapi", reqs)
         self.assertIn("uvicorn", reqs)
+        self.assertIn("psycopg[binary]", reqs)
+
+    def test_docker_disables_hy_mt_auto_and_includes_ollama_scripts(self) -> None:
+        dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("COPY scripts /app/scripts", dockerfile)
+        self.assertIn("TAIWAN_DAILY_ENABLE_HY_MT_AUTO=false", dockerfile)
+
+        compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+        service = compose["services"]["taiwan-daily"]
+        self.assertIn("./scripts:/app/scripts", service["volumes"])
+        self.assertEqual(
+            str(service["environment"].get("TAIWAN_DAILY_ENABLE_HY_MT_AUTO", "")).lower(),
+            "false",
+        )
+        self.assertNotIn("TAIWAN_DAILY_LLAMA_ENDPOINT", service["environment"])
 
 
 if __name__ == "__main__":

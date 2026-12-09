@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Manual CLI to translate latest Taiwan news with local Ollama and save to SQLite + PostgreSQL."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import sys
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from harness.env_loader import load_dotenv_file
+from taiwan_daily.local_translator import LocalLlamaTranslator
+from taiwan_daily.news import NewsService, select_latest_articles
+from taiwan_daily.storage import PostgresOllamaNewsStore, SQLiteStorage, build_postgres_dsn
+
+logger = logging.getLogger(__name__)
+DEFAULT_OLLAMA_BASE = "http://127.0.0.1:9931/v1"
+DEFAULT_OLLAMA_API_KEY = "ollama"
+
+
+def resolve_ollama_config(env: Mapping[str, str] | None = None) -> dict[str, str | None]:
+    """Resolve Ollama OpenAI-compatible settings matching sagar_ollama_server.sh."""
+    source = os.environ if env is None else env
+    endpoint = (
+        str(
+            source.get("OPENAI_BASE_URL")
+            or source.get("TAIWAN_DAILY_OLLAMA_ENDPOINT")
+            or DEFAULT_OLLAMA_BASE
+        ).strip()
+        or DEFAULT_OLLAMA_BASE
+    )
+    api_key = str(source.get("OPENAI_API_KEY") or DEFAULT_OLLAMA_API_KEY).strip()
+    model = str(source.get("OPENAI_MODEL") or "").strip() or None
+    return {
+        "endpoint": endpoint,
+        "api_key": api_key or DEFAULT_OLLAMA_API_KEY,
+        "model": model,
+    }
+
+
+def _normalize_completions_endpoint(endpoint: str) -> str:
+    cleaned = endpoint.strip().rstrip("/")
+    if cleaned.endswith("/chat/completions"):
+        return cleaned
+    if cleaned.endswith("/v1"):
+        return f"{cleaned}/chat/completions"
+    return f"{cleaned}/v1/chat/completions"
+
+
+def _models_url(endpoint: str) -> str:
+    cleaned = endpoint.strip().rstrip("/")
+    if cleaned.endswith("/v1/chat/completions"):
+        return cleaned[: -len("/chat/completions")] + "/models"
+    if cleaned.endswith("/v1"):
+        return f"{cleaned}/models"
+    return f"{cleaned}/v1/models"
+
+
+async def detect_ollama_model(client: httpx.AsyncClient, endpoint: str) -> str:
+    """Query GET /v1/models on the local Ollama server and return the first available model ID."""
+    response = await client.get(_models_url(endpoint), timeout=10.0)
+    response.raise_for_status()
+    payload = response.json()
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(models, list):
+        for entry in models:
+            if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+                return str(entry["id"]).strip()
+    raise RuntimeError(
+        f"No active model found at {_models_url(endpoint)}. Start your Ollama model first."
+    )
+
+
+async def translate_and_save_latest_news(
+    *,
+    endpoint: str = DEFAULT_OLLAMA_BASE,
+    model: str | None = None,
+    api_key: str = DEFAULT_OLLAMA_API_KEY,
+    limit: int = 10,
+    news_service: NewsService | None = None,
+    sqlite_storage: SQLiteStorage | None = None,
+    postgres_store: Any | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Fetch latest Taiwan news, translate via local Ollama, and save to SQLite & PostgreSQL."""
+    load_dotenv_file(ROOT_DIR / ".env")
+    storage = sqlite_storage or SQLiteStorage(ROOT_DIR / "instance" / "taiwan_daily.sqlite3")
+    service = news_service or NewsService(storage=storage)
+
+    pg_store = postgres_store
+    if pg_store is None:
+        pg_dsn = build_postgres_dsn()
+        if pg_dsn:
+            pg_store = PostgresOllamaNewsStore(pg_dsn)
+
+    async def _run(active_client: httpx.AsyncClient) -> dict[str, Any]:
+        active_model = (model or "").strip() or await detect_ollama_model(active_client, endpoint)
+        completions_url = _normalize_completions_endpoint(endpoint)
+        translator = LocalLlamaTranslator(
+            active_client,
+            endpoint=completions_url,
+            model=active_model,
+        )
+
+        raw_articles, errors, provider = await service._fetch_articles(active_client)
+        selected = select_latest_articles(raw_articles, limit=max(1, int(limit)))
+
+        translated_rows: list[dict[str, Any]] = []
+        now_iso = datetime.now(UTC).isoformat()
+        for article in selected:
+            try:
+                translated_title = await translator(article.original_title)
+            except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                logger.warning("Title translation skipped for %s: %s", article.id, type(exc).__name__)
+                continue
+            translated_summary = ""
+            original_summary = (article.original_summary or "").strip()
+            if original_summary:
+                try:
+                    translated_summary = await translator(original_summary)
+                except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                    logger.warning(
+                        "Summary translation skipped for %s: %s", article.id, type(exc).__name__
+                    )
+            translated_rows.append(
+                {
+                    "url": article.url,
+                    "article_id": article.id,
+                    "original_title": article.original_title,
+                    "translated_title": translated_title,
+                    "original_summary": original_summary,
+                    "translated_summary": translated_summary,
+                    "source": article.source,
+                    "category": article.category,
+                    "published_at": article.published_at.isoformat(),
+                    "provider": provider,
+                    "translator_model": active_model,
+                    "translated_at": now_iso,
+                }
+            )
+
+        sqlite_saved = storage.save_ollama_news(translated_rows, language="my")
+        postgres_saved = 0
+        postgres_error = ""
+        if pg_store is not None and translated_rows:
+            try:
+                postgres_saved = int(pg_store.save_ollama_news(translated_rows, language="my"))
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                postgres_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("PostgreSQL save failed (SQLite backup saved): %s", type(exc).__name__)
+
+        return {
+            "model": active_model,
+            "fetched": len(selected),
+            "translated": len(translated_rows),
+            "sqlite_saved": sqlite_saved,
+            "postgres_saved": postgres_saved,
+            "postgres_error": postgres_error,
+            "errors": errors,
+        }
+
+    if client is not None:
+        return await _run(client)
+    timeout = httpx.Timeout(90.0, connect=10.0)
+    headers = {
+        "User-Agent": "TaiwanDailyReading/1.0 (manual ollama sync)",
+        "Authorization": f"Bearer {api_key or DEFAULT_OLLAMA_API_KEY}",
+    }
+    async with httpx.AsyncClient(timeout=timeout, headers=headers) as owned_client:
+        return await _run(owned_client)
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_dotenv_file(ROOT_DIR / ".env")
+    defaults = resolve_ollama_config()
+    parser = argparse.ArgumentParser(
+        description=(
+            "Manually translate latest Taiwan news with local Sagar/Ollama server "
+            "(http://127.0.0.1:9931/v1) and save to SQLite backup + PostgreSQL."
+        )
+    )
+    parser.add_argument(
+        "--endpoint",
+        default=defaults["endpoint"],
+        help=f"Local Ollama OpenAI-compatible base URL (default: {DEFAULT_OLLAMA_BASE})",
+    )
+    parser.add_argument(
+        "--model",
+        default=defaults["model"],
+        help="Ollama model name (reads OPENAI_MODEL or auto-detects from /v1/models)",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=defaults["api_key"],
+        help="OpenAI-compatible API key header (default: ollama)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Number of latest Taiwan news articles to translate (default: 10)",
+    )
+    parser.add_argument(
+        "--sqlite-path",
+        default=str(ROOT_DIR / "instance" / "taiwan_daily.sqlite3"),
+        help="SQLite backup database path",
+    )
+    args = parser.parse_args(argv)
+
+    storage = SQLiteStorage(Path(args.sqlite_path))
+    report = asyncio.run(
+        translate_and_save_latest_news(
+            endpoint=str(args.endpoint),
+            model=args.model,
+            api_key=str(args.api_key),
+            limit=args.limit,
+            sqlite_storage=storage,
+        )
+    )
+    print(f"[Ollama Translate] Model: {report['model']}")
+    print(
+        f"[Ollama Translate] Fetched: {report['fetched']} | Translated: {report['translated']} "
+        f"| SQLite Backup Saved: {report['sqlite_saved']} | PostgreSQL Saved: {report['postgres_saved']}"
+    )
+    if report["postgres_error"]:
+        print(f"[Ollama Translate] PostgreSQL Notice: {report['postgres_error']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
