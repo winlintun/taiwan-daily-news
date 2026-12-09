@@ -164,7 +164,33 @@ def build_llama_request(
             False,
         )
 
-    # 5. Qwen3 (/no_think)
+    # 5. Google Gemma 4 (disable hidden thinking so Burmese text goes straight into message.content)
+    if "gemma4" in lower or "gemma-4" in lower:
+        return (
+            endpoint,
+            {
+                "model": model_name,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Translate the following {src.name} text into natural Myanmar (Burmese) "
+                            "using Myanmar Unicode. Output ONLY the Burmese translation with no "
+                            f"extra explanation.\n\n{text}"
+                        ),
+                    }
+                ],
+                "temperature": 0.2,
+                "top_p": 0.9,
+                "max_tokens": max(512, max_tokens),
+                "think": False,
+                "reasoning_effort": "none",
+                "stream": False,
+            },
+            False,
+        )
+
+    # 6. Qwen3 (/no_think)
     if "qwen3" in lower:
         return (
             endpoint,
@@ -184,6 +210,8 @@ def build_llama_request(
                 "top_p": 0.8,
                 "repeat_penalty": 1.05,
                 "max_tokens": max_tokens,
+                "think": False,
+                "reasoning_effort": "none",
                 "stream": False,
             },
             False,

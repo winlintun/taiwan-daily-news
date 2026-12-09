@@ -387,6 +387,36 @@ class OllamaNewsSyncTests(unittest.TestCase):
         self.assertIn("Google News RSS", joined)
         self.assertIn("ထိုင်ဝမ် နေ့စဉ်သတင်း တိုက်ရိုက်ဘာသာပြန်", joined)
 
+    def test_detect_ollama_model_prefers_running_api_ps_model_and_gemma4_disables_thinking(
+        self,
+    ) -> None:
+        from scripts.translate_news_ollama import detect_ollama_model
+        from taiwan_daily.local_translator import build_llama_request
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/api/ps"):
+                return httpx.Response(200, json={"models": [{"name": "gemma4:12b"}]})
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": "inkling2-mini:latest"}, {"id": "gemma4:12b"}]},
+                )
+            return httpx.Response(404)
+
+        async def exercise() -> str:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                return await detect_ollama_model(client, "http://127.0.0.1:9931/v1")
+
+        detected = asyncio.run(exercise())
+        self.assertEqual(detected, "gemma4:12b")
+
+        _, payload, is_completion = build_llama_request(
+            "http://127.0.0.1:9931/v1/chat/completions", "gemma4:12b", "生輔組-學雜費減免"
+        )
+        self.assertFalse(is_completion)
+        self.assertEqual(payload.get("think"), False)
+        self.assertEqual(payload.get("reasoning_effort"), "none")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,8 +68,39 @@ def _models_url(endpoint: str) -> str:
     return f"{cleaned}/v1/models"
 
 
+def _ps_url(endpoint: str) -> str:
+    cleaned = endpoint.strip().rstrip("/")
+    if cleaned.endswith("/v1/chat/completions"):
+        return cleaned[: -len("/v1/chat/completions")] + "/api/ps"
+    if cleaned.endswith("/v1"):
+        return cleaned[: -len("/v1")] + "/api/ps"
+    return f"{cleaned}/api/ps"
+
+
 async def detect_ollama_model(client: httpx.AsyncClient, endpoint: str) -> str:
-    """Query GET /v1/models on the local Ollama server and return the first available model ID."""
+    """Prefer currently loaded Ollama model via GET /api/ps, then fall back to GET /v1/models."""
+    ps_candidates = [_ps_url(endpoint)]
+    ollama_base = str(os.getenv("OLLAMA_BASE_URL") or "").strip()
+    if ollama_base:
+        candidate = _ps_url(ollama_base)
+        if candidate not in ps_candidates:
+            ps_candidates.append(candidate)
+
+    for ps_url in ps_candidates:
+        try:
+            ps_response = await client.get(ps_url, timeout=5.0)
+            if ps_response.status_code == 200:
+                ps_payload = ps_response.json()
+                running = ps_payload.get("models") if isinstance(ps_payload, dict) else None
+                if isinstance(running, list):
+                    for entry in running:
+                        if isinstance(entry, dict):
+                            name = str(entry.get("name") or entry.get("model") or "").strip()
+                            if name:
+                                return name
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError):
+            continue
+
     response = await client.get(_models_url(endpoint), timeout=10.0)
     response.raise_for_status()
     payload = response.json()
@@ -141,8 +172,9 @@ async def translate_and_save_latest_news(
             try:
                 translated_title = await translator(article.original_title)
             except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
-                logger.warning("Title translation skipped for %s: %s", article.id, type(exc).__name__)
-                _emit(f"[{idx}/{total}] SKIPPED title ({type(exc).__name__})")
+                reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                logger.warning("Title translation skipped for %s: %s", article.id, reason)
+                _emit(f"[{idx}/{total}] SKIPPED title ({reason})")
                 continue
             elapsed = time.monotonic() - started
             _emit(f"[{idx}/{total}] Title OK ({elapsed:.1f}s): {translated_title}")
@@ -157,10 +189,9 @@ async def translate_and_save_latest_news(
                 try:
                     translated_summary = await translator(original_summary)
                 except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
-                    logger.warning(
-                        "Summary translation skipped for %s: %s", article.id, type(exc).__name__
-                    )
-                    _emit(f"[{idx}/{total}] Summary skipped ({type(exc).__name__})")
+                    reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                    logger.warning("Summary translation skipped for %s: %s", article.id, reason)
+                    _emit(f"[{idx}/{total}] Summary skipped ({reason})")
                 else:
                     sum_elapsed = time.monotonic() - sum_started
                     _emit(f"[{idx}/{total}] Summary OK ({sum_elapsed:.1f}s)")
