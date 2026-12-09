@@ -664,6 +664,50 @@ class OllamaNewsSyncTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_translate_page_db_only_when_hy_mt_disabled_returns_saved_or_not_translated(
+        self,
+    ) -> None:
+        import os
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        from taiwan_daily.app import create_app
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = SQLiteStorage(Path(tmpdir) / "db_only_reader.sqlite3")
+            storage.save_translated_page(
+                url="https://example.com.tw/already-translated",
+                language="my",
+                original_title="已翻譯新聞",
+                translated_title="ဘာသာပြန်ပြီးသား သတင်း",
+                original_content="原文內容。",
+                translated_content="မြန်မာဘာသာပြန် အပြည့်အစုံ စာသား။",
+                translator_model="gemma4:12b",
+            )
+            service = NewsService(storage=storage)
+            with patch.dict(os.environ, {"TAIWAN_DAILY_ENABLE_HY_MT_AUTO": "false"}):
+                client = TestClient(create_app(news_service=service))
+
+                # 1. Translated article -> returns saved Burmese data immediately
+                ok_resp = client.post(
+                    "/api/news/translate-page",
+                    json={"url": "https://example.com.tw/already-translated", "title": "已翻譯新聞"},
+                )
+                self.assertEqual(ok_resp.status_code, 200)
+                self.assertEqual(
+                    ok_resp.json()["paragraphs"],
+                    ["မြန်မာဘာသာပြန် အပြည့်အစုံ စာသား။"],
+                )
+
+                # 2. Untranslated article -> does NOT call GGUF/HTTP, returns clean not-translated notice
+                miss_resp = client.post(
+                    "/api/news/translate-page",
+                    json={"url": "https://example.com.tw/not-translated-yet", "title": "未翻譯"},
+                )
+                self.assertEqual(miss_resp.status_code, 400)
+                self.assertIn("မပြန်ရသေးပါ", miss_resp.json()["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

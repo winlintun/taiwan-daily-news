@@ -203,10 +203,10 @@ async function loadTranslatedPage(article, buttonElement, containerElement) {
   translatingPageIds.add(article.id);
   buttonElement.disabled = true;
   buttonElement.classList.add("is-translating");
-  buttonElement.replaceChildren(createSpinner(), document.createTextNode("ဘာသာပြန်နေပါသည်…"));
+  buttonElement.replaceChildren(createSpinner(), document.createTextNode("ဖတ်ယူနေပါသည်…"));
   containerElement.hidden = false;
   containerElement.replaceChildren(
-    createTranslationLoader("မူရင်းသတင်းစာမျက်နှာကို ရယူပြီး မြန်မာဘာသာပြန်နေပါသည်…")
+    createTranslationLoader("သိမ်းဆည်းထားသော မြန်မာဘာသာပြန်ကို ဖတ်ယူနေပါသည်…")
   );
   try {
     const payload = await fetchJson("/api/news/translate-page", {
@@ -239,7 +239,7 @@ async function loadTranslatedPage(article, buttonElement, containerElement) {
     );
     buttonElement.disabled = false;
     buttonElement.classList.remove("is-translating");
-    buttonElement.textContent = "သတင်းအပြည့်အစုံ ဘာသာပြန်ဖတ်ရန်";
+    buttonElement.textContent = "မြန်မာဘာသာပြန် ဖတ်ရန်";
   }
 }
 
@@ -344,7 +344,7 @@ function renderNews() {
       ? "အပြည့်အစုံ ပိတ်မည်"
       : (article.has_saved_page || savedPage)
         ? "သိမ်းထားပြီးသား အပြည့်အစုံ ဖတ်ရန်"
-        : "သတင်းအပြည့်အစုံ ဘာသာပြန်ဖတ်ရန်";
+        : "မြန်မာဘာသာပြန် ဖတ်ရန်";
     const translateButton = makeElement(
       "button",
       `translate-button${isTranslating ? " is-translating" : ""}`,

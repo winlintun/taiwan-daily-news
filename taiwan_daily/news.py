@@ -1108,6 +1108,46 @@ class NewsService:
                 "translator_model": cached["translator_model"] or self.llama_model,
             }
 
+        hy_mt_disabled = os.getenv("TAIWAN_DAILY_ENABLE_HY_MT_AUTO", "true").strip().lower() in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+        if hy_mt_disabled:
+            ollama_rows: list[dict[str, Any]] = []
+            if self.postgres_store is not None:
+                pg_ollama = getattr(self.postgres_store, "list_ollama_news", None)
+                if callable(pg_ollama):
+                    try:
+                        ollama_rows = pg_ollama(limit=50, language="my")
+                    except (RuntimeError, OSError, ValueError, TypeError):
+                        ollama_rows = []
+            if not ollama_rows:
+                sqlite_ollama = getattr(self.storage, "list_ollama_news", None)
+                if callable(sqlite_ollama):
+                    try:
+                        ollama_rows = sqlite_ollama(limit=50, language="my")
+                    except (sqlite3.Error, OSError):
+                        ollama_rows = []
+            for row in ollama_rows:
+                if _normal_url(str(row.get("url") or "")) != canonical_url:
+                    continue
+                summary = str(row.get("summary") or "").strip()
+                burmese_paras = _filter_burmese_paragraphs(summary) if summary else []
+                if burmese_paras and _BURMESE_SCRIPT_RE.search(burmese_paras[0]):
+                    return {
+                        "url": canonical_url,
+                        "original_title": str(row.get("original_title") or title.strip()),
+                        "translated_title": str(row.get("title") or title.strip()),
+                        "original_content": str(row.get("original_summary") or ""),
+                        "translated_content": "\n\n".join(burmese_paras),
+                        "paragraphs": burmese_paras,
+                        "cached": True,
+                        "translator_model": str(row.get("translator_model") or "Ollama"),
+                    }
+            raise ValueError("ဤသတင်းကို မြန်မာဘာသာ မပြန်ရသေးပါ။")
+
         async def run_with_client(active_client: httpx.AsyncClient) -> dict[str, Any]:
             try:
                 response = await active_client.get(validated_url, follow_redirects=True)
