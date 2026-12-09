@@ -599,10 +599,12 @@ class PostgresOllamaNewsStore:
             try:
                 driver = importlib.import_module(mod_name)
                 try:
-                    return driver.connect(self.dsn, connect_timeout=5)
+                    return driver.connect(self.dsn, connect_timeout=10)
                 except Exception as exc:
+                    detail = re.sub(r"://[^@\s]+@", "://***@", str(exc)).strip()
+                    short = detail.splitlines()[0][:180] if detail else type(exc).__name__
                     raise RuntimeError(
-                        f"PostgreSQL connection failed ({type(exc).__name__})"
+                        f"PostgreSQL connection failed ({type(exc).__name__}: {short})"
                     ) from exc
             except ImportError:
                 continue
