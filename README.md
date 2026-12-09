@@ -36,8 +36,9 @@ Runtime state — memory `*.json`/`*.lock` files, logs, and CLI tooling state su
 
 ## Taiwan Daily Reading (Ubuntu Docker Dev + PostgreSQL + Manual Ollama)
 ```bash
-docker compose up -d --build                     # Start website container (127.0.0.1:8000, hy-mt auto disabled)
-curl http://127.0.0.1:8000/health                # Health check
-.venv/bin/python scripts/translate_news_ollama.py # Manually translate latest 10 news via local Ollama -> PostgreSQL + SQLite backup
+docker compose up -d --build                                              # Start website container (127.0.0.1:8000, hy-mt auto disabled)
+TAIWAN_DAILY_PORT=8080 docker compose up -d --build                       # Override host port if 8000 is already allocated
+curl http://127.0.0.1:8000/health                                         # Health check
+.venv/bin/python scripts/translate_news_ollama.py --timeout 180 --retries 2 --cooldown 0.5  # Manually translate latest 10 news via local Ollama -> PostgreSQL + SQLite backup
 ```
-Expose securely via **Cloudflare Tunnel → Add Route** pointing to `http://127.0.0.1:8000`. Full details in [taiwan_daily/README.md](taiwan_daily/README.md).
+Expose securely via **Cloudflare Tunnel → Add Route** pointing to `http://127.0.0.1:8000` (or `http://127.0.0.1:${TAIWAN_DAILY_PORT}`). Full details in [taiwan_daily/README.md](taiwan_daily/README.md).

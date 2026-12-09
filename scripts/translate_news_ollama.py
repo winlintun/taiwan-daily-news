@@ -88,6 +88,10 @@ async def translate_and_save_latest_news(
     model: str | None = None,
     api_key: str = DEFAULT_OLLAMA_API_KEY,
     limit: int = 10,
+    timeout_seconds: float = 180.0,
+    max_retries: int = 2,
+    retry_delay_seconds: float = 2.0,
+    cooldown_seconds: float = 0.5,
     news_service: NewsService | None = None,
     sqlite_storage: SQLiteStorage | None = None,
     postgres_store: Any | None = None,
@@ -111,6 +115,9 @@ async def translate_and_save_latest_news(
             active_client,
             endpoint=completions_url,
             model=active_model,
+            auto_detect_model=False,
+            max_retries=max_retries,
+            retry_delay_seconds=retry_delay_seconds,
         )
 
         raw_articles, errors, provider = await service._fetch_articles(active_client)
@@ -127,12 +134,16 @@ async def translate_and_save_latest_news(
             translated_summary = ""
             original_summary = (article.original_summary or "").strip()
             if original_summary:
+                if cooldown_seconds > 0:
+                    await asyncio.sleep(cooldown_seconds)
                 try:
                     translated_summary = await translator(original_summary)
                 except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
                     logger.warning(
                         "Summary translation skipped for %s: %s", article.id, type(exc).__name__
                     )
+            if cooldown_seconds > 0:
+                await asyncio.sleep(cooldown_seconds)
             translated_rows.append(
                 {
                     "url": article.url,
@@ -172,7 +183,7 @@ async def translate_and_save_latest_news(
 
     if client is not None:
         return await _run(client)
-    timeout = httpx.Timeout(90.0, connect=10.0)
+    timeout = httpx.Timeout(max(10.0, float(timeout_seconds)), connect=10.0)
     headers = {
         "User-Agent": "TaiwanDailyReading/1.0 (manual ollama sync)",
         "Authorization": f"Bearer {api_key or DEFAULT_OLLAMA_API_KEY}",
@@ -212,6 +223,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of latest Taiwan news articles to translate (default: 10)",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="Read timeout in seconds per Ollama request (default: 180.0)",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=2,
+        help="Retry attempts on ReadTimeout or 502/503/504 errors (default: 2)",
+    )
+    parser.add_argument(
+        "--cooldown",
+        type=float,
+        default=0.5,
+        help="Cooldown seconds between Ollama requests to prevent proxy 502 spikes (default: 0.5)",
+    )
+    parser.add_argument(
         "--sqlite-path",
         default=str(ROOT_DIR / "instance" / "taiwan_daily.sqlite3"),
         help="SQLite backup database path",
@@ -225,6 +254,9 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             api_key=str(args.api_key),
             limit=args.limit,
+            timeout_seconds=args.timeout,
+            max_retries=args.retries,
+            cooldown_seconds=args.cooldown,
             sqlite_storage=storage,
         )
     )

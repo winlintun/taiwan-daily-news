@@ -58,8 +58,8 @@ def estimate_max_tokens(text: str, src_code: str) -> int:
     """Estimate safe max_tokens for Burmese Unicode output."""
 
     if src_code in ("zh", "ja", "ko"):
-        return min(4096, max(1024, math.ceil(len(text) * 8)))
-    return min(4096, max(512, math.ceil(len(text) * 3)))
+        return min(2048, max(256, math.ceil(len(text) * 8)))
+    return min(2048, max(192, math.ceil(len(text) * 3)))
 
 
 def _replace_endpoint_suffix(endpoint: str, target_suffix: str) -> str:
@@ -222,12 +222,18 @@ class LocalLlamaTranslator:
         *,
         endpoint: str = DEFAULT_LLAMA_ENDPOINT,
         model: str = DEFAULT_LLAMA_MODEL,
+        auto_detect_model: bool = True,
+        max_retries: int = 0,
+        retry_delay_seconds: float = 1.5,
     ) -> None:
         self.client = client
         self.endpoint = endpoint.strip() or DEFAULT_LLAMA_ENDPOINT
         self.default_model = model.strip() or DEFAULT_LLAMA_MODEL
         self.active_model = self.default_model
-        self._model_checked = False
+        self._auto_detect_model = bool(auto_detect_model)
+        self._model_checked = not self._auto_detect_model
+        self.max_retries = max(0, int(max_retries))
+        self.retry_delay_seconds = max(0.0, float(retry_delay_seconds))
         self._lock = asyncio.Lock()
 
     @staticmethod
@@ -296,12 +302,29 @@ class LocalLlamaTranslator:
             url, payload, is_completion = build_llama_request(
                 self.endpoint, model_name, cleaned_input
             )
-            response = await self.client.post(
-                url,
-                headers={"Content-Type": "application/json"},
-                json=payload,
-            )
-            response.raise_for_status()
+            response: httpx.Response | None = None
+            for attempt in range(self.max_retries + 1):
+                try:
+                    response = await self.client.post(
+                        url,
+                        headers={"Content-Type": "application/json"},
+                        json=payload,
+                    )
+                    response.raise_for_status()
+                    break
+                except httpx.TimeoutException:
+                    if attempt >= self.max_retries:
+                        raise
+                    if self.retry_delay_seconds > 0:
+                        await asyncio.sleep(self.retry_delay_seconds * (attempt + 1))
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code if exc.response is not None else 0
+                    if status_code not in {429, 502, 503, 504} or attempt >= self.max_retries:
+                        raise
+                    if self.retry_delay_seconds > 0:
+                        await asyncio.sleep(self.retry_delay_seconds * (attempt + 1))
+            if response is None:
+                raise RuntimeError("Local llama-server returned no response")
             data = response.json()
             choices = data.get("choices") or []
             if not choices or not isinstance(choices[0], dict):

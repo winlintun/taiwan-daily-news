@@ -206,6 +206,82 @@ class OllamaNewsSyncTests(unittest.TestCase):
         self.assertEqual(cfg["api_key"], "ollama")
         self.assertEqual(cfg["model"], "qwen3:8b")
 
+    def test_ollama_cli_retries_on_502_and_read_timeout_and_preserves_model_id(self) -> None:
+        import json
+
+        from scripts.translate_news_ollama import translate_and_save_latest_news
+        from taiwan_daily.local_translator import estimate_max_tokens
+
+        # Short Chinese headline should not request 1024+ tokens (avoids local Ollama ReadTimeout)
+        self.assertLessEqual(estimate_max_tokens("台灣今日焦點新聞", "zh"), 256)
+
+        attempts = {"count": 0}
+        seen_models: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(200, json={"data": [{"id": "hf.co/org/qwen3:8b"}]})
+            if request.url.path.endswith("/v1/chat/completions"):
+                attempts["count"] += 1
+                payload = json.loads(request.content)
+                seen_models.append(str(payload.get("model")))
+                if attempts["count"] == 1:
+                    raise httpx.ReadTimeout("simulated slow local proxy")
+                if attempts["count"] == 2:
+                    return httpx.Response(502, text="Bad Gateway")
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {"message": {"content": "ထိုင်ဝမ် နေ့စဉ်သတင်း ဘာသာပြန်ပြီး"}}
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "retry_backup.sqlite3")
+                sample_articles = [
+                    Article(
+                        id="tw-retry-1",
+                        title="台灣今日焦點新聞",
+                        original_title="台灣今日焦點新聞",
+                        summary="",
+                        original_summary="",
+                        url="https://example.com.tw/retry-1",
+                        source="CNA",
+                        source_url="https://example.com.tw",
+                        category="general",
+                        category_label="အထွေထွေ",
+                        published_at=datetime(2026, 12, 10, 0, 0, tzinfo=UTC),
+                    )
+                ]
+                service = NewsService(storage=storage)
+                service._fetch_articles = AsyncMock(  # type: ignore[method-assign]
+                    return_value=(sample_articles, [], "WorldNewsAPI")
+                )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    report = await translate_and_save_latest_news(
+                        endpoint="http://127.0.0.1:9931/v1",
+                        model="hf.co/org/qwen3:8b",
+                        limit=10,
+                        max_retries=2,
+                        retry_delay_seconds=0.0,
+                        cooldown_seconds=0.0,
+                        news_service=service,
+                        sqlite_storage=storage,
+                        client=client,
+                    )
+
+                self.assertEqual(report["translated"], 1)
+                self.assertEqual(report["sqlite_saved"], 1)
+                self.assertEqual(attempts["count"], 3)
+                self.assertEqual(seen_models[0], "hf.co/org/qwen3:8b")
+
+        asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,6 +80,8 @@ The repository includes `Dockerfile`, `docker-compose.yml`, and `.dockerignore` 
 
 ```bash
 docker compose up -d --build
+# If port 8000 is already allocated on the host, override the localhost port:
+TAIWAN_DAILY_PORT=8080 docker compose up -d --build
 docker compose logs -f taiwan-daily
 ```
 
@@ -91,7 +93,7 @@ curl http://127.0.0.1:8000/health
 ```
 
 4. **Cloudflare Tunnel → Add Route:**
-   - The container binds strictly to `127.0.0.1:8000:8000` so port `8000` is never exposed directly to the public internet.
+   - The container binds strictly to `127.0.0.1:${TAIWAN_DAILY_PORT:-8000}:8000` so the website port is never exposed directly to the public internet.
    - In **Cloudflare Zero Trust Dashboard → Networks → Tunnels → Select your Tunnel → Public Hostname → Add a public hostname (Add Route)**:
      - **Subdomain / Domain:** e.g. `news.yourdomain.com`
      - **Service Type:** `HTTP`
@@ -106,7 +108,8 @@ curl http://127.0.0.1:8000/health
 /home/winlintun/Desktop/sagar_local_server/sagar_ollama_server.sh
 
 # Terminal 2: Translate latest 10 news & save to PostgreSQL + SQLite backup
-.venv/bin/python scripts/translate_news_ollama.py
+# Includes built-in retry/backoff for ReadTimeout & 502/503/504 plus inter-request cooldown
+.venv/bin/python scripts/translate_news_ollama.py --timeout 180 --retries 2 --cooldown 0.5
 ```
 
 6. Stop the container when finished:
