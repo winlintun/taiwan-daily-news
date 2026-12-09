@@ -5,10 +5,10 @@ services:
       dockerfile: Dockerfile
     container_name: taiwan-daily-dev
     restart: unless-stopped
-    # Bind to localhost only — expose safely via Cloudflare Tunnel -> Add Route (http://127.0.0.1:8000)
-    # Override host port if 8000 is already allocated: TAIWAN_DAILY_PORT=8080 docker compose up -d
+    # Bind to localhost only — expose safely via Cloudflare Tunnel -> Add Route (http://127.0.0.1:8088)
+    # Override host port if needed: TAIWAN_DAILY_PORT=8088 docker compose up -d
     ports:
-      - "127.0.0.1:${TAIWAN_DAILY_PORT:-8000}:8000"
+      - "127.0.0.1:${TAIWAN_DAILY_PORT:-8088}:8000"
     env_file:
       - .env
     environment:

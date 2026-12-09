@@ -80,24 +80,24 @@ The repository includes `Dockerfile`, `docker-compose.yml`, and `.dockerignore` 
 
 ```bash
 docker compose up -d --build
-# If port 8000 is already allocated on the host, override the localhost port:
-TAIWAN_DAILY_PORT=8080 docker compose up -d --build
+# Default host port is 8088 (override with TAIWAN_DAILY_PORT=<port> if needed):
+TAIWAN_DAILY_PORT=8088 docker compose up -d --build
 docker compose logs -f taiwan-daily
 ```
 
 3. Verify local health on the Ubuntu server:
 
 ```bash
-curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8088/health
 # {"status":"ok"}
 ```
 
 4. **Cloudflare Tunnel → Add Route:**
-   - The container binds strictly to `127.0.0.1:${TAIWAN_DAILY_PORT:-8000}:8000` so the website port is never exposed directly to the public internet.
+   - The container binds strictly to `127.0.0.1:${TAIWAN_DAILY_PORT:-8088}:8000` so the website port is never exposed directly to the public internet.
    - In **Cloudflare Zero Trust Dashboard → Networks → Tunnels → Select your Tunnel → Public Hostname → Add a public hostname (Add Route)**:
      - **Subdomain / Domain:** e.g. `news.yourdomain.com`
      - **Service Type:** `HTTP`
-     - **URL:** `127.0.0.1:8000`
+     - **URL:** `127.0.0.1:8088`
    - `uvicorn` runs with `--proxy-headers --forwarded-allow-ips=*` to respect Cloudflare Tunnel proxy headers.
    - `docker-compose.yml` sets `TAIWAN_DAILY_ENABLE_HY_MT_AUTO: "false"`, includes `psycopg[binary]` for connecting to your existing PostgreSQL database (`host.docker.internal:host-gateway` is enabled for host PostgreSQL), and mounts `./scripts:/app/scripts` + `./instance:/app/instance`.
 

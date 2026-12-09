@@ -22,7 +22,7 @@ class DockerDevSetupTests(unittest.TestCase):
     def test_docker_compose_binds_localhost_for_cloudflare_tunnel_and_mounts_volumes(self) -> None:
         compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
         service = compose["services"]["taiwan-daily"]
-        self.assertIn("127.0.0.1:${TAIWAN_DAILY_PORT:-8000}:8000", service["ports"])
+        self.assertIn("127.0.0.1:${TAIWAN_DAILY_PORT:-8088}:8000", service["ports"])
         self.assertIn("host.docker.internal:host-gateway", service["extra_hosts"])
         self.assertIn("./instance:/app/instance", service["volumes"])
         self.assertIn("./taiwan_daily:/app/taiwan_daily", service["volumes"])
