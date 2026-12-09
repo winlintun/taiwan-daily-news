@@ -6,7 +6,7 @@ A personal, Burmese-language daily reading website for Taiwan news and weather i
 
 - Ten newest deduplicated stories from six Taiwan external news queries (technology, media, government, music, AI, cybersecurity) plus `student` announcements sourced **exclusively** from **國立臺中科技大學 (NUTC)**. WorldNewsAPI is primary with sequential pacing, HTTP `429` retry, early stop on `401`/`402`/`403`, and automatic per-category Google News RSS fallback.
 - **Strict Cooldown Caching (`快取冷卻鎖定`):** WorldNewsAPI is strictly locked to **10 minutes (`600s`)** and NUTC School News is strictly locked to **1 day (`86400s`)** using both in-memory cache and persistent SQLite `feed_cache`, so page reloads, refresh clicks, or server restarts never exceed the cooldown.
-- **Manual Local Ollama + PostgreSQL / SQLite Backup (`本地 Ollama 手動翻譯與資料庫同步`):** Run your local Ollama server (e.g. `sagar_ollama_server.sh` at `http://127.0.0.1:9931/v1`) and execute `.venv/bin/python scripts/translate_news_ollama.py` to translate the latest 10 Taiwan news stories into Burmese and save them to the **`ollama_translated_news`** table in **PostgreSQL** (`DATABASE_URL`, `DATABASE_USER`, `DATABASE_PASSWORD`) and **SQLite backup** (`instance/taiwan_daily.sqlite3`). The website serves saved `ollama_translated_news` automatically (PostgreSQL first, SQLite backup fallback).
+- **Manual Local Ollama + PostgreSQL / SQLite Backup (`本地 Ollama 手動翻譯與資料庫同步`):** Run your local Ollama server (e.g. `sagar_ollama_server.sh` at `http://127.0.0.1:9931/v1` with `gemma4:12b`) and execute `.venv/bin/python scripts/translate_news_ollama.py --rss-only --limit 10` to stream live progress while translating both titles and **full source article text** into Burmese, saving to **`ollama_translated_news`** and **`translated_pages`** in **PostgreSQL** (`DATABASE_URL`, `DATABASE_USER`/`DATABASE_USERNAME`, `DATABASE_PASSWORD`) and **SQLite backup** (`instance/taiwan_daily.sqlite3`). The website (`/` and `/translated`) serves saved PostgreSQL translations first with automatic SQLite backup fallback (`connect_timeout=10`).
 - **Translation Animations (`翻譯動畫`):** Spinner + shimmer skeleton loading animations appear during initial fetch and manual full-page translation (live status via `GET /api/news/translate-status` and `GET /api/school/translate-status`).
 - **Legacy `hy-mt-page-translator` Disabled in Docker (`停用舊版 hy-mt 自動服務`):** `Dockerfile` and `docker-compose.yml` set `TAIWAN_DAILY_ENABLE_HY_MT_AUTO=false` so the home Linux server container never spawns `llama-server` or `hy-mt` auto-translation on page load.
 - Traditional Chinese headlines, summaries, and full source pages translated into Burmese:
@@ -107,9 +107,11 @@ curl http://127.0.0.1:8088/health
 # Terminal 1: Start local Ollama server (http://127.0.0.1:9931/v1)
 /home/winlintun/Desktop/sagar_local_server/sagar_ollama_server.sh
 
-# Terminal 2: Translate latest 10 news & save to PostgreSQL + SQLite backup
-# Includes built-in retry/backoff for ReadTimeout & 502/503/504 plus inter-request cooldown
-.venv/bin/python scripts/translate_news_ollama.py --timeout 180 --retries 2 --cooldown 0.5
+# Terminal 2: Translate latest 10 news (titles + full source text) & save to PostgreSQL + SQLite backup
+# Auto-detects loaded model via /api/ps (preferring gemma4/translation models), streams live progress,
+# and includes built-in retry/backoff for ReadTimeout & 502/503/504 plus inter-request cooldown.
+# Use --rss-only to skip WorldNewsAPI quota checks; use --titles-only to skip full-page fetching.
+.venv/bin/python scripts/translate_news_ollama.py --rss-only --limit 10 --timeout 180 --retries 2 --cooldown 0.5
 ```
 
 6. Stop the container when finished:

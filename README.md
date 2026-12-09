@@ -39,6 +39,6 @@ Runtime state — memory `*.json`/`*.lock` files, logs, and CLI tooling state su
 docker compose up -d --build                                              # Start website container (127.0.0.1:8088, hy-mt auto disabled)
 TAIWAN_DAILY_PORT=8088 docker compose up -d --build                       # Optional explicit host port override (default: 8088)
 curl http://127.0.0.1:8088/health                                         # Health check
-.venv/bin/python scripts/translate_news_ollama.py --timeout 180 --retries 2 --cooldown 0.5  # Manually translate latest 10 news via local Ollama -> PostgreSQL + SQLite backup
+.venv/bin/python scripts/translate_news_ollama.py --rss-only --limit 10   # Translate titles + full source text via local Ollama (auto-detects gemma4/running model) -> PostgreSQL + SQLite backup
 ```
 Expose securely via **Cloudflare Tunnel → Add Route** pointing to `http://127.0.0.1:8088`. Full details in [taiwan_daily/README.md](taiwan_daily/README.md).
