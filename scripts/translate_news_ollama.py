@@ -157,6 +157,7 @@ async def translate_and_save_latest_news(
     retry_delay_seconds: float = 2.0,
     cooldown_seconds: float = 0.5,
     translate_source_pages: bool = True,
+    force: bool = False,
     news_service: NewsService | None = None,
     sqlite_storage: SQLiteStorage | None = None,
     postgres_store: Any | None = None,
@@ -197,22 +198,58 @@ async def translate_and_save_latest_news(
         total = len(selected)
         _emit(f"[Ollama Translate] Fetched {total} articles via {provider}")
 
+        existing_news_by_url: dict[str, dict[str, Any]] = {}
+        existing_page_urls: set[str] = set()
+        if not force:
+            selected_urls = [_normal_url(a.url) for a in selected if a.url]
+            for store in (pg_store, storage):
+                if store is None:
+                    continue
+                lister = getattr(store, "list_ollama_news", None)
+                if callable(lister):
+                    try:
+                        for row in lister(limit=200, language="my"):
+                            key = _normal_url(str(row.get("url") or ""))
+                            if key and key not in existing_news_by_url:
+                                existing_news_by_url[key] = row
+                    except (RuntimeError, OSError, ValueError, TypeError):
+                        pass
+                has_pages = getattr(store, "has_translated_pages", None)
+                if callable(has_pages) and selected_urls:
+                    try:
+                        existing_page_urls.update(has_pages(selected_urls, "my"))
+                    except (RuntimeError, OSError, ValueError, TypeError):
+                        pass
+
         translated_rows: list[dict[str, Any]] = []
         pages_saved_sqlite = 0
         pages_saved_postgres = 0
+        skipped_existing = 0
         now_iso = datetime.now(UTC).isoformat()
         for idx, article in enumerate(selected, start=1):
-            _emit(f"[{idx}/{total}] Translating title: {article.original_title}")
-            started = time.monotonic()
-            try:
-                translated_title = await translator(article.original_title)
-            except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
-                reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-                logger.warning("Title translation skipped for %s: %s", article.id, reason)
-                _emit(f"[{idx}/{total}] SKIPPED title ({reason})")
+            article_key = _normal_url(article.url)
+            existing_row = None if force else existing_news_by_url.get(article_key)
+            has_existing_page = (not force) and (article_key in existing_page_urls)
+            if existing_row is not None and (not translate_source_pages or has_existing_page):
+                skipped_existing += 1
+                _emit(f"[{idx}/{total}] Already translated (skipped): {article.original_title}")
                 continue
-            elapsed = time.monotonic() - started
-            _emit(f"[{idx}/{total}] Title OK ({elapsed:.1f}s): {translated_title}")
+
+            if existing_row is not None and str(existing_row.get("title") or "").strip():
+                translated_title = str(existing_row["title"]).strip()
+                _emit(f"[{idx}/{total}] Title already saved (reused): {translated_title}")
+            else:
+                _emit(f"[{idx}/{total}] Translating title: {article.original_title}")
+                started = time.monotonic()
+                try:
+                    translated_title = await translator(article.original_title)
+                except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                    reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                    logger.warning("Title translation skipped for %s: %s", article.id, reason)
+                    _emit(f"[{idx}/{total}] SKIPPED title ({reason})")
+                    continue
+                elapsed = time.monotonic() - started
+                _emit(f"[{idx}/{total}] Title OK ({elapsed:.1f}s): {translated_title}")
 
             translated_summary = ""
             original_summary = (article.original_summary or "").strip()
@@ -349,6 +386,7 @@ async def translate_and_save_latest_news(
             "model": active_model,
             "fetched": len(selected),
             "translated": len(translated_rows),
+            "skipped_existing": skipped_existing,
             "sqlite_saved": sqlite_saved,
             "postgres_saved": postgres_saved,
             "pages_saved_sqlite": pages_saved_sqlite,
@@ -427,6 +465,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Translate only titles/summaries without fetching full source article text",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-translate articles even if they are already saved in PostgreSQL/SQLite",
+    )
+    parser.add_argument(
         "--sqlite-path",
         default=str(ROOT_DIR / "instance" / "taiwan_daily.sqlite3"),
         help="SQLite backup database path",
@@ -450,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
             max_retries=args.retries,
             cooldown_seconds=args.cooldown,
             translate_source_pages=not args.titles_only,
+            force=args.force,
             news_service=service,
             sqlite_storage=storage,
             progress_callback=_print_progress,
@@ -458,6 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[Ollama Translate] Model: {report['model']}")
     print(
         f"[Ollama Translate] Fetched: {report['fetched']} | Translated: {report['translated']} "
+        f"| Skipped Existing: {report['skipped_existing']} "
         f"| SQLite Backup Saved: {report['sqlite_saved']} | PostgreSQL Saved: {report['postgres_saved']} "
         f"| Full Pages Saved (SQLite/PG): {report['pages_saved_sqlite']}/{report['pages_saved_postgres']}"
     )

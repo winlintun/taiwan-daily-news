@@ -708,6 +708,88 @@ class OllamaNewsSyncTests(unittest.TestCase):
                 self.assertEqual(miss_resp.status_code, 400)
                 self.assertIn("မပြန်ရသေးပါ", miss_resp.json()["detail"])
 
+    def test_ollama_cli_skips_already_translated_news_unless_force_is_set(self) -> None:
+        from scripts.translate_news_ollama import translate_and_save_latest_news
+
+        llm_calls = {"count": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(200, json={"data": [{"id": "gemma4:12b"}]})
+            if request.url.path.endswith("/v1/chat/completions"):
+                llm_calls["count"] += 1
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": "ထိုင်ဝမ် သတင်းအသစ်"}}]},
+                )
+            return httpx.Response(404)
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "skip_existing.sqlite3")
+                storage.save_ollama_news(
+                    [
+                        {
+                            "url": "https://example.com.tw/already-done",
+                            "article_id": "done-1",
+                            "original_title": "已翻譯舊新聞",
+                            "translated_title": "ဘာသာပြန်ပြီးသား သတင်းဟောင်း",
+                            "original_summary": "舊摘要",
+                            "translated_summary": "အကျဉ်းဟောင်း",
+                            "source": "CNA",
+                            "category": "tech",
+                            "published_at": "2026-12-10T00:00:00+00:00",
+                            "provider": "Google News RSS",
+                            "translator_model": "gemma4:12b",
+                        }
+                    ]
+                )
+                storage.save_translated_page(
+                    url="https://example.com.tw/already-done",
+                    language="my",
+                    original_title="已翻譯舊新聞",
+                    translated_title="ဘာသာပြန်ပြီးသား သတင်းဟောင်း",
+                    original_content="原文",
+                    translated_content="ဘာသာပြန်ပြီးသား စာသား။",
+                    translator_model="gemma4:12b",
+                )
+                sample_articles = [
+                    Article(
+                        id="done-1",
+                        title="已翻譯舊新聞",
+                        original_title="已翻譯舊新聞",
+                        summary="",
+                        original_summary="",
+                        url="https://example.com.tw/already-done",
+                        source="CNA",
+                        source_url="https://example.com.tw",
+                        category="tech",
+                        category_label="နည်းပညာ",
+                        published_at=datetime(2026, 12, 10, 0, 0, tzinfo=UTC),
+                    )
+                ]
+                service = NewsService(storage=storage)
+                service._fetch_articles = AsyncMock(  # type: ignore[method-assign]
+                    return_value=(sample_articles, [], "Google News RSS")
+                )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    report = await translate_and_save_latest_news(
+                        endpoint="http://127.0.0.1:9931/v1",
+                        model="gemma4:12b",
+                        limit=10,
+                        cooldown_seconds=0.0,
+                        news_service=service,
+                        sqlite_storage=storage,
+                        client=client,
+                    )
+
+                self.assertEqual(llm_calls["count"], 0)
+                self.assertEqual(report["skipped_existing"], 1)
+                self.assertEqual(report["translated"], 0)
+
+        asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()
