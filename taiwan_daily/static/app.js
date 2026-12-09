@@ -215,6 +215,19 @@ async function loadTranslatedPage(article, buttonElement, containerElement) {
       body: JSON.stringify({ url: article.url, title: article.original_title || article.title }),
     });
     translatingPageIds.delete(article.id);
+    if (payload.translated === false || !(Array.isArray(payload.paragraphs) && payload.paragraphs.length)) {
+      containerElement.replaceChildren(
+        makeElement(
+          "p",
+          "translation-note",
+          `${payload.detail || "ဤသတင်းကို မြန်မာဘာသာ မပြန်ရသေးပါ။"} — မူရင်းသတင်းလင့်ခ်တွင် တိုက်ရိုက်ဖတ်နိုင်ပါသည်။`
+        )
+      );
+      buttonElement.disabled = false;
+      buttonElement.classList.remove("is-translating");
+      buttonElement.textContent = "မြန်မာဘာသာပြန် ဖတ်ရန်";
+      return;
+    }
     translatedPages.set(article.id, payload);
     expandedPageIds.add(article.id);
     article.has_saved_page = true;

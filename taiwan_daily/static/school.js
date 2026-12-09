@@ -200,7 +200,7 @@
       translateBtn.className = "translate-button";
       translateBtn.textContent = item.has_saved_page
         ? "သိမ်းထားပြီးသား အပြည့်အစုံ ဖတ်ရန်"
-        : "စာမျက်နှာအပြည့် ဘာသာပြန်မည်";
+        : "မြန်မာဘာသာပြန် ဖတ်ရန်";
 
       let loadedFullPage = false;
       translateBtn.addEventListener("click", async () => {
@@ -213,10 +213,10 @@
         }
         translateBtn.disabled = true;
         translateBtn.classList.add("is-translating");
-        translateBtn.replaceChildren(createSpinner(), document.createTextNode("ဘာသာပြန်နေပါသည်…"));
+        translateBtn.replaceChildren(createSpinner(), document.createTextNode("ဖတ်ယူနေပါသည်…"));
         readerBox.hidden = false;
         readerBox.replaceChildren(
-          createTranslationLoader("ကျောင်းကြေငြာချက် အပြည့်အစုံကို ဘာသာပြန်နေပါသည်…")
+          createTranslationLoader("သိမ်းဆည်းထားသော မြန်မာဘာသာပြန်ကို ဖတ်ယူနေပါသည်…")
         );
         try {
           const resp = await fetch("/api/news/translate-page", {
@@ -227,6 +227,16 @@
           const data = await resp.json();
           if (!resp.ok) {
             throw new Error(data.detail || `HTTP ${resp.status}`);
+          }
+          if (data.translated === false || !(Array.isArray(data.paragraphs) && data.paragraphs.length)) {
+            readerBox.replaceChildren();
+            const noticeEl = document.createElement("p");
+            noticeEl.className = "translation-note";
+            noticeEl.textContent = `${data.detail || "ဤသတင်းကို မြန်မာဘာသာ မပြန်ရသေးပါ။"} — မူရင်းလင့်ခ်တွင် တိုက်ရိုက်ဖတ်နိုင်ပါသည်။`;
+            readerBox.appendChild(noticeEl);
+            translateBtn.classList.remove("is-translating");
+            translateBtn.textContent = "မြန်မာဘာသာပြန် ဖတ်ရန်";
+            return;
           }
           readerBox.replaceChildren();
           const metaLine = document.createElement("div");
@@ -252,7 +262,7 @@
           errEl.textContent = err instanceof Error ? err.message : "ဘာသာပြန်၍မရသေးပါ။";
           readerBox.appendChild(errEl);
           translateBtn.classList.remove("is-translating");
-          translateBtn.textContent = "စာမျက်နှာအပြည့် ဘာသာပြန်မည်";
+          translateBtn.textContent = "မြန်မာဘာသာပြန် ဖတ်ရန်";
         } finally {
           translateBtn.disabled = false;
         }

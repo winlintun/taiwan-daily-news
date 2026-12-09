@@ -1146,7 +1146,18 @@ class NewsService:
                         "cached": True,
                         "translator_model": str(row.get("translator_model") or "Ollama"),
                     }
-            raise ValueError("ဤသတင်းကို မြန်မာဘာသာ မပြန်ရသေးပါ။")
+            return {
+                "url": canonical_url,
+                "original_title": title.strip(),
+                "translated_title": title.strip(),
+                "original_content": "",
+                "translated_content": "",
+                "paragraphs": [],
+                "cached": False,
+                "translated": False,
+                "detail": "ဤသတင်းကို မြန်မာဘာသာ မပြန်ရသေးပါ။",
+                "translator_model": "",
+            }
 
         async def run_with_client(active_client: httpx.AsyncClient) -> dict[str, Any]:
             try:

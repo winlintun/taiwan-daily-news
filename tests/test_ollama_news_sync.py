@@ -700,12 +700,13 @@ class OllamaNewsSyncTests(unittest.TestCase):
                     ["မြန်မာဘာသာပြန် အပြည့်အစုံ စာသား။"],
                 )
 
-                # 2. Untranslated article -> does NOT call GGUF/HTTP, returns clean not-translated notice
+                # 2. Untranslated article -> does NOT call GGUF/HTTP, returns 200 with translated=False (no console 400)
                 miss_resp = client.post(
                     "/api/news/translate-page",
                     json={"url": "https://example.com.tw/not-translated-yet", "title": "未翻譯"},
                 )
-                self.assertEqual(miss_resp.status_code, 400)
+                self.assertEqual(miss_resp.status_code, 200)
+                self.assertFalse(miss_resp.json()["translated"])
                 self.assertIn("မပြန်ရသေးပါ", miss_resp.json()["detail"])
 
     def test_ollama_cli_skips_already_translated_news_unless_force_is_set(self) -> None:
