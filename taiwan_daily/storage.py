@@ -885,14 +885,18 @@ class PostgresOllamaNewsStore:
             paragraphs = [p.strip() for p in translated_content.split("\n\n") if p.strip()]
             if not paragraphs:
                 continue
+            translated_title = str(row[2] or row[1] or "")
             posts.append(
                 {
                     "url": str(row[0]),
+                    "title": translated_title,
                     "original_title": str(row[1] or ""),
-                    "translated_title": str(row[2] or row[1] or ""),
+                    "translated_title": translated_title,
+                    "summary": paragraphs[0],
                     "original_content": str(row[3] or ""),
                     "translated_content": translated_content,
                     "paragraphs": paragraphs,
+                    "has_full_page": True,
                     "translator_model": str(row[5] or ""),
                     "translated_at": str(row[6] or ""),
                 }

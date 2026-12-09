@@ -711,11 +711,14 @@ class NewsService:
         }
 
     async def get_news(self, force_refresh: bool = False) -> dict[str, Any]:
-        del force_refresh  # Cooldown (10 min) is strictly enforced even on page reload/refresh.
-        if self._cached is not None and time.monotonic() < self._expires_at:
+        if not force_refresh and self._cached is not None and time.monotonic() < self._expires_at:
             return self._cached
         async with self._lock:
-            if self._cached is not None and time.monotonic() < self._expires_at:
+            if (
+                not force_refresh
+                and self._cached is not None
+                and time.monotonic() < self._expires_at
+            ):
                 return self._cached
             saved_ollama = self._load_ollama_db_news(limit=10)
             if saved_ollama is not None:
@@ -723,6 +726,8 @@ class NewsService:
                 self._expires_at = time.monotonic() + self.cache_seconds
                 self._schedule_cache_cleanup()
                 return saved_ollama
+            if self._cached is not None and time.monotonic() < self._expires_at:
+                return self._cached
             persisted = self._load_persistent_cache()
             if persisted is not None:
                 payload, remaining = persisted

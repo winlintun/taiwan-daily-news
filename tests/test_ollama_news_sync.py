@@ -531,6 +531,84 @@ class OllamaNewsSyncTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_postgres_list_translated_posts_includes_title_and_has_full_page_and_refresh_reloads_db(
+        self,
+    ) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from taiwan_daily.storage import PostgresOllamaNewsStore
+
+        pg_store = PostgresOllamaNewsStore("postgresql://u:p@100.124.133.72:5432/my_news")
+        pg_store._ready = True
+        fake_cursor = MagicMock()
+        fake_cursor.fetchall.return_value = [
+            (
+                "https://example.com.tw/p1",
+                "台灣新聞標題",
+                "ထိုင်ဝမ် သတင်း ခေါင်းစဉ်",
+                "台灣新聞內容第一段。",
+                "ထိုင်ဝမ် သတင်း အကြောင်းအရာ ပထမစာပိုဒ်။",
+                "gemma4:12b",
+                "2026-12-10T01:00:00+00:00",
+            )
+        ]
+        fake_conn = MagicMock()
+        fake_conn.__enter__.return_value = fake_conn
+        fake_conn.cursor.return_value.__enter__.return_value = fake_cursor
+
+        with patch.object(pg_store, "_connect", return_value=fake_conn):
+            posts = pg_store.list_translated_posts(limit=10)
+
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["title"], "ထိုင်ဝမ် သတင်း ခေါင်းစဉ်")
+        self.assertTrue(posts[0]["has_full_page"])
+
+        async def exercise_refresh() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "refresh.sqlite3")
+                storage.save_ollama_news(
+                    [
+                        {
+                            "url": "https://example.com.tw/old",
+                            "article_id": "old-1",
+                            "original_title": "舊聞",
+                            "translated_title": "သတင်းဟောင်း",
+                            "original_summary": "",
+                            "translated_summary": "အကျဉ်းဟောင်း",
+                            "source": "CNA",
+                            "category": "tech",
+                            "published_at": "2026-12-10T00:00:00+00:00",
+                            "provider": "Google News RSS",
+                            "translator_model": "gemma4:12b",
+                        }
+                    ]
+                )
+                service = NewsService(storage=storage)
+                first = await service.get_news()
+                self.assertEqual(first["total"], 1)
+
+                storage.save_ollama_news(
+                    [
+                        {
+                            "url": "https://example.com.tw/new",
+                            "article_id": "new-2",
+                            "original_title": "新聞",
+                            "translated_title": "သတင်းအသစ်",
+                            "original_summary": "",
+                            "translated_summary": "အကျဉ်းအသစ်",
+                            "source": "CNA",
+                            "category": "tech",
+                            "published_at": "2026-12-10T02:00:00+00:00",
+                            "provider": "Google News RSS",
+                            "translator_model": "gemma4:12b",
+                        }
+                    ]
+                )
+                refreshed = await service.get_news(force_refresh=True)
+                self.assertEqual(refreshed["total"], 2)
+
+        asyncio.run(exercise_refresh())
+
 
 if __name__ == "__main__":
     unittest.main()

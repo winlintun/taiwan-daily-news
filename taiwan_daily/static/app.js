@@ -312,7 +312,9 @@ function renderNews() {
     content.append(makeElement("h3", "news-title", article.title || article.original_title));
     const summary = article.summary && article.summary !== article.title
       ? article.summary
-      : "အနှစ်ချုပ် မပါဝင်ပါ — အပြည့်အစုံဖတ်ရန် မူရင်းသတင်းလင့်ခ်ကို ဖွင့်ပါ။";
+      : article.has_saved_page
+        ? "မြန်မာဘာသာပြန် အပြည့်အစုံ အသင့်ရှိပါသည် — အောက်ပါခလုတ်ကို နှိပ်၍ ဖတ်ရှုပါ။"
+        : "အနှစ်ချုပ် မပါဝင်ပါ — အပြည့်အစုံဖတ်ရန် အောက်ပါခလုတ်ကို နှိပ်ပါ။";
     content.append(makeElement("p", "news-summary", summary));
     if (article.translation_error) {
       content.append(makeElement("p", "translation-note", `${article.translation_error} — မူရင်းခေါင်းစဉ်ကို ပြထားပါသည်။`));
