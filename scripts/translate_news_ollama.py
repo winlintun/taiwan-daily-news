@@ -28,6 +28,8 @@ from taiwan_daily.news import (
     _normal_url,
     _validate_source_page_url,
     extract_source_page_paragraphs,
+    is_google_news_article_url,
+    resolve_google_news_url,
     select_latest_articles,
 )
 from taiwan_daily.storage import PostgresOllamaNewsStore, SQLiteStorage, build_postgres_dsn
@@ -216,15 +218,24 @@ async def translate_and_save_latest_news(
             label: str,
         ) -> dict[str, Any] | None:
             """Fetch the source page, translate its paragraphs, save to SQLite + PostgreSQL."""
+            fetch_url = validated_url
+            if is_google_news_article_url(validated_url):
+                _emit(f"{label} Resolving Google News redirect: {validated_url}")
+                resolved_url = await resolve_google_news_url(validated_url, active_client)
+                if resolved_url:
+                    _emit(f"{label} Resolved to publisher: {resolved_url}")
+                    fetch_url = resolved_url
+                else:
+                    _emit(f"{label} Google News resolution failed; trying wrapper directly")
             try:
                 try:
                     page_resp = await active_client.get(
-                        validated_url, follow_redirects=True, timeout=25.0
+                        fetch_url, follow_redirects=True, timeout=25.0
                     )
                 except (httpx.ConnectTimeout, httpx.ConnectError):
-                    if not validated_url.startswith("http://"):
+                    if not fetch_url.startswith("http://"):
                         raise
-                    https_url = "https://" + validated_url[len("http://") :]
+                    https_url = "https://" + fetch_url[len("http://") :]
                     page_resp = await active_client.get(
                         https_url, follow_redirects=True, timeout=25.0
                     )

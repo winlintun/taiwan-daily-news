@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import html
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -18,7 +19,7 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import defusedxml.ElementTree as ET
 import httpx
@@ -39,6 +40,7 @@ from taiwan_daily.storage import (
 
 logger = logging.getLogger(__name__)
 GOOGLE_NEWS_URL = "https://news.google.com/rss/search"
+GOOGLE_NEWS_BATCH_EXECUTE_URL = "https://news.google.com/_/DotsSplashUi/data/batchexecute"
 WORLD_NEWS_URL = "https://api.worldnewsapi.com/search-news"
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 MYMEMORY_TRANSLATE_URL = "https://api.mymemory.translated.net/get"
@@ -208,6 +210,140 @@ def extract_source_page_paragraphs(
         if len(paragraphs) >= max_paragraphs:
             break
     return paragraphs
+
+
+def is_google_news_article_url(url: str) -> bool:
+    """Detect news.google.com article wrappers (RSS/read) that hide the publisher URL."""
+
+    parts = urlsplit(url.strip())
+    if (parts.hostname or "").lower() != "news.google.com":
+        return False
+    path = parts.path or ""
+    return "/articles/" in path or "/read/" in path
+
+
+def _google_news_article_id(url: str) -> str:
+    parts = urlsplit(url.strip())
+    return parts.path.rstrip("/").rpartition("/")[2] or ""
+
+
+def _parse_garturlres(raw: str) -> str | None:
+    """Extract the publisher URL from a batchexecute wrb.fr/Fbv4je response."""
+
+    text = raw.strip()
+    if text.startswith(")]}'"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+    # Skip the digit length line that precedes the JSON payload.
+    body = text.lstrip()
+    head, _, tail = body.partition("\n")
+    if head.strip().isdigit():
+        body = tail
+    try:
+        # raw_decode tolerates trailing length-prefixed chunks after the payload.
+        envelopes = json.JSONDecoder().raw_decode(body)[0]
+    except (json.JSONDecodeError, ValueError, IndexError):
+        return None
+    for envelope in envelopes if isinstance(envelopes, list) else []:
+        if not (
+            isinstance(envelope, list)
+            and len(envelope) >= 3
+            and envelope[0] == "wrb.fr"
+            and envelope[1] == "Fbv4je"
+        ):
+            continue
+        try:
+            payload = json.loads(str(envelope[2]))
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(payload, list)
+            and len(payload) >= 2
+            and payload[0] == "garturlres"
+            and isinstance(payload[1], str)
+            and payload[1].startswith(("http://", "https://"))
+        ):
+            return payload[1]
+    return None
+
+
+async def resolve_google_news_url(
+    url: str, client: httpx.AsyncClient, *, timeout: float = 15.0
+) -> str | None:
+    """Resolve a news.google.com wrapper to the real publisher URL (two HTTP steps).
+
+    Step 1 fetches the article splash page for a per-article signature and
+    timestamp; step 2 asks Google's ``batchexecute`` RPC (garturlreq/Fbv4je) for
+    the destination. Returns None on any failure so callers can fall back.
+    """
+
+    article_id = _google_news_article_id(url)
+    if not article_id or not is_google_news_article_url(url):
+        return None
+    try:
+        page = await client.get(url, follow_redirects=True, timeout=timeout)
+        page.raise_for_status()
+    except (httpx.HTTPError, OSError, TimeoutError):
+        return None
+    signature = re.search(r'data-n-a-sg="([^"]+)"', page.text)
+    timestamp = re.search(r'data-n-a-ts="([^"]+)"', page.text)
+    if not signature or not timestamp or not timestamp.group(1).isdigit():
+        return None
+    rpc_inner = json.dumps(
+        [
+            "garturlreq",
+            [
+                [
+                    "X",
+                    "X",
+                    ["X", "X"],
+                    None,
+                    None,
+                    1,
+                    1,
+                    "US:en",
+                    None,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    1,
+                ],
+                "X",
+                "X",
+                1,
+                [1, 1, 1],
+                1,
+                1,
+                None,
+                0,
+                0,
+                None,
+                0,
+            ],
+            article_id,
+            int(timestamp.group(1)),
+            signature.group(1),
+        ],
+        separators=(",", ":"),
+    )
+    f_req = json.dumps([[["Fbv4je", rpc_inner, None, "generic"]]], separators=(",", ":"))
+    try:
+        response = await client.post(
+            GOOGLE_NEWS_BATCH_EXECUTE_URL,
+            content=f"f.req={quote(f_req)}",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Referer": "https://news.google.com/",
+            },
+            timeout=timeout,
+        )
+        response.raise_for_status()
+    except (httpx.HTTPError, OSError, TimeoutError):
+        return None
+    return _parse_garturlres(response.text)
 
 
 def _validate_source_page_url(url: str) -> str:
@@ -1237,12 +1373,20 @@ class NewsService:
             }
 
         async def run_with_client(active_client: httpx.AsyncClient) -> dict[str, Any]:
+            fetch_url = validated_url
+            if is_google_news_article_url(validated_url):
+                resolved_url = await resolve_google_news_url(validated_url, active_client)
+                if resolved_url:
+                    logger.info(
+                        "Resolved Google News wrapper %s -> %s", canonical_url, resolved_url
+                    )
+                    fetch_url = resolved_url
             try:
-                response = await active_client.get(validated_url, follow_redirects=True)
+                response = await active_client.get(fetch_url, follow_redirects=True)
             except (httpx.ConnectTimeout, httpx.ConnectError):
-                if not validated_url.startswith("http://"):
+                if not fetch_url.startswith("http://"):
                     raise
-                https_url = "https://" + validated_url[len("http://") :]
+                https_url = "https://" + fetch_url[len("http://") :]
                 response = await active_client.get(https_url, follow_redirects=True)
             response.raise_for_status()
             paragraphs = extract_source_page_paragraphs(response.text)
