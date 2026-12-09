@@ -22,7 +22,13 @@ if str(ROOT_DIR) not in sys.path:
 
 from harness.env_loader import load_dotenv_file
 from taiwan_daily.local_translator import LocalLlamaTranslator
-from taiwan_daily.news import NewsService, select_latest_articles
+from taiwan_daily.news import (
+    NewsService,
+    _normal_url,
+    _validate_source_page_url,
+    extract_source_page_paragraphs,
+    select_latest_articles,
+)
 from taiwan_daily.storage import PostgresOllamaNewsStore, SQLiteStorage, build_postgres_dsn
 
 logger = logging.getLogger(__name__)
@@ -150,6 +156,7 @@ async def translate_and_save_latest_news(
     max_retries: int = 2,
     retry_delay_seconds: float = 2.0,
     cooldown_seconds: float = 0.5,
+    translate_source_pages: bool = True,
     news_service: NewsService | None = None,
     sqlite_storage: SQLiteStorage | None = None,
     postgres_store: Any | None = None,
@@ -191,6 +198,8 @@ async def translate_and_save_latest_news(
         _emit(f"[Ollama Translate] Fetched {total} articles via {provider}")
 
         translated_rows: list[dict[str, Any]] = []
+        pages_saved_sqlite = 0
+        pages_saved_postgres = 0
         now_iso = datetime.now(UTC).isoformat()
         for idx, article in enumerate(selected, start=1):
             _emit(f"[{idx}/{total}] Translating title: {article.original_title}")
@@ -221,6 +230,89 @@ async def translate_and_save_latest_news(
                 else:
                     sum_elapsed = time.monotonic() - sum_started
                     _emit(f"[{idx}/{total}] Summary OK ({sum_elapsed:.1f}s)")
+
+            if translate_source_pages and article.url:
+                try:
+                    validated_url = _validate_source_page_url(article.url)
+                    canonical_url = _normal_url(validated_url)
+                    _emit(f"[{idx}/{total}] Fetching source text: {canonical_url}")
+                    try:
+                        page_resp = await active_client.get(
+                            validated_url, follow_redirects=True, timeout=25.0
+                        )
+                    except (httpx.ConnectTimeout, httpx.ConnectError):
+                        if not validated_url.startswith("http://"):
+                            raise
+                        https_url = "https://" + validated_url[len("http://") :]
+                        page_resp = await active_client.get(
+                            https_url, follow_redirects=True, timeout=25.0
+                        )
+                    page_resp.raise_for_status()
+                    paragraphs = extract_source_page_paragraphs(page_resp.text)
+                except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                    paragraphs = []
+                    _emit(f"[{idx}/{total}] Source fetch skipped ({type(exc).__name__})")
+
+                if paragraphs:
+                    translated_paragraphs: list[str] = []
+                    translated_ok = 0
+                    p_total = len(paragraphs)
+                    for p_idx, paragraph in enumerate(paragraphs, start=1):
+                        if cooldown_seconds > 0:
+                            await asyncio.sleep(cooldown_seconds)
+                        p_started = time.monotonic()
+                        try:
+                            burmese_para = await translator(paragraph)
+                            translated_paragraphs.append(burmese_para)
+                            translated_ok += 1
+                            p_elapsed = time.monotonic() - p_started
+                            _emit(f"[{idx}/{total}] Source [{p_idx}/{p_total}] OK ({p_elapsed:.1f}s)")
+                        except (
+                            httpx.HTTPError,
+                            OSError,
+                            TimeoutError,
+                            ValueError,
+                            TypeError,
+                        ) as exc:
+                            translated_paragraphs.append(paragraph)
+                            _emit(
+                                f"[{idx}/{total}] Source [{p_idx}/{p_total}] skipped ({type(exc).__name__})"
+                            )
+                    if translated_ok > 0:
+                        original_content = "\n\n".join(paragraphs)
+                        translated_content = "\n\n".join(translated_paragraphs)
+                        if not translated_summary:
+                            translated_summary = translated_paragraphs[0]
+                            original_summary = original_summary or paragraphs[0]
+                        if storage.save_translated_page(
+                            url=canonical_url,
+                            language="my",
+                            original_title=article.original_title,
+                            translated_title=translated_title,
+                            original_content=original_content,
+                            translated_content=translated_content,
+                            translator_model=active_model,
+                        ):
+                            pages_saved_sqlite += 1
+                        if pg_store is not None:
+                            pg_page_saver = getattr(pg_store, "save_translated_page", None)
+                            if callable(pg_page_saver):
+                                try:
+                                    if pg_page_saver(
+                                        url=canonical_url,
+                                        language="my",
+                                        original_title=article.original_title,
+                                        translated_title=translated_title,
+                                        original_content=original_content,
+                                        translated_content=translated_content,
+                                        translator_model=active_model,
+                                    ):
+                                        pages_saved_postgres += 1
+                                except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                                    _emit(
+                                        f"[{idx}/{total}] PostgreSQL page save failed ({type(exc).__name__})"
+                                    )
+
             if cooldown_seconds > 0:
                 await asyncio.sleep(cooldown_seconds)
             translated_rows.append(
@@ -259,6 +351,8 @@ async def translate_and_save_latest_news(
             "translated": len(translated_rows),
             "sqlite_saved": sqlite_saved,
             "postgres_saved": postgres_saved,
+            "pages_saved_sqlite": pages_saved_sqlite,
+            "pages_saved_postgres": pages_saved_postgres,
             "postgres_error": postgres_error,
             "errors": errors,
         }
@@ -328,6 +422,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip WorldNewsAPI (avoids HTTP 402 quota warning) and fetch directly from Google News RSS",
     )
     parser.add_argument(
+        "--titles-only",
+        action="store_true",
+        help="Translate only titles/summaries without fetching full source article text",
+    )
+    parser.add_argument(
         "--sqlite-path",
         default=str(ROOT_DIR / "instance" / "taiwan_daily.sqlite3"),
         help="SQLite backup database path",
@@ -350,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_seconds=args.timeout,
             max_retries=args.retries,
             cooldown_seconds=args.cooldown,
+            translate_source_pages=not args.titles_only,
             news_service=service,
             sqlite_storage=storage,
             progress_callback=_print_progress,
@@ -358,7 +458,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[Ollama Translate] Model: {report['model']}")
     print(
         f"[Ollama Translate] Fetched: {report['fetched']} | Translated: {report['translated']} "
-        f"| SQLite Backup Saved: {report['sqlite_saved']} | PostgreSQL Saved: {report['postgres_saved']}"
+        f"| SQLite Backup Saved: {report['sqlite_saved']} | PostgreSQL Saved: {report['postgres_saved']} "
+        f"| Full Pages Saved (SQLite/PG): {report['pages_saved_sqlite']}/{report['pages_saved_postgres']}"
     )
     if report["postgres_error"]:
         print(f"[Ollama Translate] PostgreSQL Notice: {report['postgres_error']}")

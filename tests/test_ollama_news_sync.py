@@ -438,6 +438,99 @@ class OllamaNewsSyncTests(unittest.TestCase):
 
         self.assertEqual(asyncio.run(exercise()), "gemma4:12b")
 
+    def test_ollama_cli_translates_full_source_text_and_saves_to_sqlite_and_postgres(self) -> None:
+        from scripts.translate_news_ollama import translate_and_save_latest_news
+
+        class FakePostgresStore:
+            def __init__(self) -> None:
+                self.saved_news: list[dict[str, object]] = []
+                self.saved_pages: list[dict[str, object]] = []
+
+            def save_ollama_news(
+                self, items: list[dict[str, object]], language: str = "my"
+            ) -> int:
+                del language
+                self.saved_news.extend(items)
+                return len(items)
+
+            def save_translated_page(self, **kwargs: object) -> bool:
+                self.saved_pages.append(dict(kwargs))
+                return True
+
+        article_html = """<!doctype html>
+        <html><body><article>
+          <p>台灣半導體產業今年再度創下出口新高，多家科技公司擴大在台投資研發中心。</p>
+          <p>經濟部表示，政府將持續推動人工智慧與綠能基礎建設，協助中小企業數位轉型。</p>
+        </article></body></html>"""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(200, json={"data": [{"id": "gemma4:12b"}]})
+            if str(request.url) == "https://example.com.tw/full-story-1":
+                return httpx.Response(200, text=article_html)
+            if request.url.path.endswith("/v1/chat/completions"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "ထိုင်ဝမ် တစ်ပိုင်းလျှပ်ကူးပစ္စည်း လုပ်ငန်း စံချိန်သစ်တင်သည်။"
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "full_source.sqlite3")
+                pg_store = FakePostgresStore()
+                sample_articles = [
+                    Article(
+                        id="tw-full-1",
+                        title="台灣半導體出口創高",
+                        original_title="台灣半導體出口創高",
+                        summary="",
+                        original_summary="",
+                        url="https://example.com.tw/full-story-1",
+                        source="CNA",
+                        source_url="https://example.com.tw",
+                        category="tech",
+                        category_label="နည်းပညာ",
+                        published_at=datetime(2026, 12, 10, 0, 0, tzinfo=UTC),
+                    )
+                ]
+                service = NewsService(storage=storage)
+                service._fetch_articles = AsyncMock(  # type: ignore[method-assign]
+                    return_value=(sample_articles, [], "Google News RSS")
+                )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    report = await translate_and_save_latest_news(
+                        endpoint="http://127.0.0.1:9931/v1",
+                        model="gemma4:12b",
+                        limit=1,
+                        cooldown_seconds=0.0,
+                        news_service=service,
+                        sqlite_storage=storage,
+                        postgres_store=pg_store,
+                        client=client,
+                    )
+
+                self.assertEqual(report["pages_saved_sqlite"], 1)
+                self.assertEqual(report["pages_saved_postgres"], 1)
+                self.assertEqual(len(pg_store.saved_pages), 1)
+                cached_page = storage.get_translated_page("https://example.com.tw/full-story-1", "my")
+                self.assertIsNotNone(cached_page)
+                assert cached_page is not None
+                self.assertIn("ထိုင်ဝမ်", cached_page["translated_content"])
+                # Empty RSS summary should be filled from first translated source paragraph
+                self.assertTrue(pg_store.saved_news[0]["translated_summary"])
+
+        asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()

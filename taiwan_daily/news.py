@@ -680,12 +680,19 @@ class NewsService:
                     )
         if not articles:
             return None
+        normalized_urls = [_normal_url(str(item.get("url") or "")) for item in articles]
+        saved_pages: set[str] = set()
+        if self.postgres_store is not None:
+            pg_has = getattr(self.postgres_store, "has_translated_pages", None)
+            if callable(pg_has):
+                try:
+                    saved_pages.update(pg_has(normalized_urls, "my"))
+                except (RuntimeError, OSError, ValueError, TypeError):
+                    pass
         try:
-            saved_pages = self.storage.has_translated_pages(
-                [_normal_url(str(item.get("url") or "")) for item in articles], "my"
-            )
+            saved_pages.update(self.storage.has_translated_pages(normalized_urls, "my"))
         except (sqlite3.Error, OSError):
-            saved_pages = set()
+            pass
         for item in articles:
             item["has_saved_page"] = _normal_url(str(item.get("url") or "")) in saved_pages
         latest_ts = str(articles[0].get("translated_at") or datetime.now(UTC).isoformat())
@@ -951,14 +958,26 @@ class NewsService:
         return [*articles, *student_articles], [*errors, *rss_errors], "Google News RSS"
 
     def get_translated_posts(self, limit: int = 20) -> dict[str, Any]:
-        """Return latest saved translated posts from SQLite without mutating stored rows."""
+        """Return latest saved translated posts from PostgreSQL first, then SQLite backup."""
 
         safe_limit = max(1, min(int(limit), 100))
-        try:
-            posts = self.storage.list_translated_posts(limit=safe_limit, language="my")
-        except (sqlite3.Error, OSError) as exc:
-            logger.warning("Saved translated posts read failed: %s", type(exc).__name__)
-            posts = []
+        posts: list[dict[str, Any]] = []
+        if self.postgres_store is not None:
+            pg_lister = getattr(self.postgres_store, "list_translated_posts", None)
+            if callable(pg_lister):
+                try:
+                    posts = pg_lister(limit=safe_limit, language="my")
+                except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                    logger.warning(
+                        "PostgreSQL translated_pages read failed, using SQLite: %s",
+                        type(exc).__name__,
+                    )
+        if not posts:
+            try:
+                posts = self.storage.list_translated_posts(limit=safe_limit, language="my")
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("Saved translated posts read failed: %s", type(exc).__name__)
+                posts = []
         return {
             "posts": posts,
             "total": len(posts),
@@ -976,11 +995,23 @@ class NewsService:
 
         validated_url = _validate_source_page_url(url)
         canonical_url = _normal_url(validated_url)
-        try:
-            cached = self.storage.get_translated_page(canonical_url, "my")
-        except (sqlite3.Error, OSError) as exc:
-            logger.warning("Translated page cache read failed: %s", type(exc).__name__)
-            cached = None
+        cached: dict[str, str] | None = None
+        if self.postgres_store is not None:
+            pg_getter = getattr(self.postgres_store, "get_translated_page", None)
+            if callable(pg_getter):
+                try:
+                    cached = pg_getter(canonical_url, "my")
+                except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                    logger.warning(
+                        "PostgreSQL translated_pages lookup failed, using SQLite: %s",
+                        type(exc).__name__,
+                    )
+        if not cached:
+            try:
+                cached = self.storage.get_translated_page(canonical_url, "my")
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("Translated page cache read failed: %s", type(exc).__name__)
+                cached = None
         if cached:
             paragraphs = [p for p in cached["translated_content"].split("\n\n") if p.strip()]
             return {

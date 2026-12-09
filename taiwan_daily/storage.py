@@ -97,6 +97,19 @@ CREATE TABLE IF NOT EXISTS ollama_translated_news (
 );
 CREATE INDEX IF NOT EXISTS idx_ollama_translated_news_published
 ON ollama_translated_news(published_at DESC);
+CREATE TABLE IF NOT EXISTS translated_pages (
+    url TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'my',
+    original_title TEXT NOT NULL DEFAULT '',
+    translated_title TEXT NOT NULL DEFAULT '',
+    original_content TEXT NOT NULL,
+    translated_content TEXT NOT NULL,
+    translator_model TEXT NOT NULL DEFAULT '',
+    translated_at TEXT NOT NULL,
+    PRIMARY KEY (url, language)
+);
+CREATE INDEX IF NOT EXISTS idx_pg_translated_pages_time
+ON translated_pages(translated_at DESC);
 """
 
 
@@ -734,3 +747,154 @@ class PostgresOllamaNewsStore:
             }
             for row in rows
         ]
+
+    def save_translated_page(
+        self,
+        *,
+        url: str,
+        language: str = "my",
+        original_title: str,
+        translated_title: str,
+        original_content: str,
+        translated_content: str,
+        translator_model: str = "",
+    ) -> bool:
+        cleaned_url = url.strip()
+        if not cleaned_url or not translated_content.strip():
+            return False
+        self._ensure_schema()
+        now_iso = datetime.now(UTC).isoformat()
+        sql = """
+            INSERT INTO translated_pages (
+                url, language, original_title, translated_title,
+                original_content, translated_content, translator_model, translated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT(url, language) DO UPDATE SET
+                original_title = EXCLUDED.original_title,
+                translated_title = EXCLUDED.translated_title,
+                original_content = EXCLUDED.original_content,
+                translated_content = EXCLUDED.translated_content,
+                translator_model = EXCLUDED.translator_model,
+                translated_at = EXCLUDED.translated_at
+        """
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        sql,
+                        (
+                            cleaned_url,
+                            language,
+                            original_title,
+                            translated_title,
+                            original_content,
+                            translated_content,
+                            translator_model,
+                            now_iso,
+                        ),
+                    )
+                conn.commit()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL page write failed ({type(exc).__name__})") from exc
+        return True
+
+    def get_translated_page(
+        self, url: str, language: str = "my"
+    ) -> dict[str, str] | None:
+        cleaned_url = url.strip()
+        if not cleaned_url:
+            return None
+        self._ensure_schema()
+        try:
+            with self._connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT original_title, translated_title, original_content,
+                           translated_content, translator_model, translated_at
+                    FROM translated_pages
+                    WHERE url = %s AND language = %s
+                    """,
+                    (cleaned_url, language),
+                )
+                row = cur.fetchone()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL page read failed ({type(exc).__name__})") from exc
+        if not row:
+            return None
+        return {
+            "original_title": str(row[0] or ""),
+            "translated_title": str(row[1] or ""),
+            "original_content": str(row[2] or ""),
+            "translated_content": str(row[3] or ""),
+            "translator_model": str(row[4] or ""),
+            "translated_at": str(row[5] or ""),
+        }
+
+    def has_translated_pages(self, urls: list[str], language: str = "my") -> set[str]:
+        cleaned = [u.strip() for u in urls if u and u.strip()]
+        if not cleaned:
+            return set()
+        self._ensure_schema()
+        try:
+            with self._connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT url FROM translated_pages
+                    WHERE language = %s AND url = ANY(%s)
+                    """,
+                    (language, cleaned),
+                )
+                rows = cur.fetchall()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL page lookup failed ({type(exc).__name__})") from exc
+        return {str(row[0]) for row in rows if row and row[0]}
+
+    def list_translated_posts(
+        self, limit: int = 20, language: str = "my"
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        self._ensure_schema()
+        try:
+            with self._connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT url, original_title, translated_title, original_content,
+                           translated_content, translator_model, translated_at
+                    FROM translated_pages
+                    WHERE language = %s
+                    ORDER BY translated_at DESC
+                    LIMIT %s
+                    """,
+                    (language, int(limit)),
+                )
+                rows = cur.fetchall()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL pages list failed ({type(exc).__name__})") from exc
+        posts: list[dict[str, Any]] = []
+        for row in rows:
+            translated_content = str(row[4] or "")
+            paragraphs = [p.strip() for p in translated_content.split("\n\n") if p.strip()]
+            if not paragraphs:
+                continue
+            posts.append(
+                {
+                    "url": str(row[0]),
+                    "original_title": str(row[1] or ""),
+                    "translated_title": str(row[2] or row[1] or ""),
+                    "original_content": str(row[3] or ""),
+                    "translated_content": translated_content,
+                    "paragraphs": paragraphs,
+                    "translator_model": str(row[5] or ""),
+                    "translated_at": str(row[6] or ""),
+                }
+            )
+        return posts
