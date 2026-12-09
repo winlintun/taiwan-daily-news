@@ -524,6 +524,16 @@ async def translate_with_storage(
     return stats
 
 
+_BURMESE_SCRIPT_RE = re.compile(r"[\u1000-\u109f]")
+
+
+def _filter_burmese_paragraphs(content: str) -> list[str]:
+    """Return Burmese-translated paragraphs only (dropping untranslated raw source paragraphs)."""
+    raw = [p.strip() for p in str(content or "").split("\n\n") if p.strip()]
+    burmese = [p for p in raw if _BURMESE_SCRIPT_RE.search(p)]
+    return burmese if burmese else raw
+
+
 class NewsService:
     """Fetch all category feeds concurrently with a short in-memory cache."""
 
@@ -963,10 +973,11 @@ class NewsService:
         return [*articles, *student_articles], [*errors, *rss_errors], "Google News RSS"
 
     def get_translated_posts(self, limit: int = 20) -> dict[str, Any]:
-        """Return latest saved translated posts from PostgreSQL first, then SQLite backup."""
+        """Return latest saved Burmese translated posts (full pages + Ollama news) from PG/SQLite."""
 
         safe_limit = max(1, min(int(limit), 100))
         posts: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
         if self.postgres_store is not None:
             pg_lister = getattr(self.postgres_store, "list_translated_posts", None)
             if callable(pg_lister):
@@ -983,9 +994,76 @@ class NewsService:
             except (sqlite3.Error, OSError) as exc:
                 logger.warning("Saved translated posts read failed: %s", type(exc).__name__)
                 posts = []
+
+        cleaned_posts: list[dict[str, Any]] = []
+        for post in posts:
+            url_key = _normal_url(str(post.get("url") or ""))
+            if not url_key or url_key in seen_urls:
+                continue
+            burmese_paras = _filter_burmese_paragraphs(
+                str(post.get("translated_content") or "\n\n".join(post.get("paragraphs") or []))
+            )
+            post_copy = dict(post)
+            post_copy["paragraphs"] = burmese_paras
+            post_copy["translated_content"] = "\n\n".join(burmese_paras)
+            post_copy["has_full_page"] = bool(burmese_paras)
+            post_copy["title"] = str(
+                post_copy.get("title")
+                or post_copy.get("translated_title")
+                or post_copy.get("original_title")
+                or ""
+            )
+            seen_urls.add(url_key)
+            cleaned_posts.append(post_copy)
+
+        # Also include Burmese-translated items from ollama_translated_news (PG first, then SQLite)
+        ollama_rows: list[dict[str, Any]] = []
+        if self.postgres_store is not None:
+            pg_ollama = getattr(self.postgres_store, "list_ollama_news", None)
+            if callable(pg_ollama):
+                try:
+                    ollama_rows = pg_ollama(limit=safe_limit, language="my")
+                except (RuntimeError, OSError, ValueError, TypeError):
+                    ollama_rows = []
+        if not ollama_rows:
+            sqlite_ollama = getattr(self.storage, "list_ollama_news", None)
+            if callable(sqlite_ollama):
+                try:
+                    ollama_rows = sqlite_ollama(limit=safe_limit, language="my")
+                except (sqlite3.Error, OSError):
+                    ollama_rows = []
+
+        for row in ollama_rows:
+            url_key = _normal_url(str(row.get("url") or ""))
+            title = str(row.get("title") or "").strip()
+            if not url_key or url_key in seen_urls or not _BURMESE_SCRIPT_RE.search(title):
+                continue
+            summary = str(row.get("summary") or "").strip()
+            burmese_paras = _filter_burmese_paragraphs(summary) if summary else []
+            seen_urls.add(url_key)
+            cleaned_posts.append(
+                {
+                    "url": str(row.get("url") or ""),
+                    "title": title,
+                    "original_title": str(row.get("original_title") or ""),
+                    "translated_title": title,
+                    "summary": summary,
+                    "source": str(row.get("source") or ""),
+                    "category": str(row.get("category") or ""),
+                    "published_at": str(row.get("published_at") or ""),
+                    "translated_at": str(row.get("translated_at") or ""),
+                    "translator_model": str(row.get("translator_model") or ""),
+                    "original_content": str(row.get("original_summary") or ""),
+                    "translated_content": "\n\n".join(burmese_paras),
+                    "paragraphs": burmese_paras,
+                    "has_full_page": bool(burmese_paras),
+                }
+            )
+
+        cleaned_posts = cleaned_posts[:safe_limit]
         return {
-            "posts": posts,
-            "total": len(posts),
+            "posts": cleaned_posts,
+            "total": len(cleaned_posts),
             "limit": safe_limit,
         }
 
@@ -1018,13 +1096,13 @@ class NewsService:
                 logger.warning("Translated page cache read failed: %s", type(exc).__name__)
                 cached = None
         if cached:
-            paragraphs = [p for p in cached["translated_content"].split("\n\n") if p.strip()]
+            paragraphs = _filter_burmese_paragraphs(cached["translated_content"])
             return {
                 "url": canonical_url,
                 "original_title": cached["original_title"],
                 "translated_title": cached["translated_title"],
                 "original_content": cached["original_content"],
-                "translated_content": cached["translated_content"],
+                "translated_content": "\n\n".join(paragraphs),
                 "paragraphs": paragraphs,
                 "cached": True,
                 "translator_model": cached["translator_model"] or self.llama_model,

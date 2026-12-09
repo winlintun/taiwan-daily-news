@@ -11,16 +11,17 @@
 <body>
   <div class="app-shell">
     <header class="topbar">
-      <div>
-        <p class="context-line">TAIWAN DAILY BRIEFING</p>
+      <div class="brand-block">
+        <p class="context-line">TAIWAN DAILY READING</p>
         <h1>ထိုင်ဝမ် နေ့စဉ်သတင်း</h1>
-        <p id="taiwan-date" class="muted">Taiwan အချိန်ဖြင့် နေ့စဉ်အကြောင်းအရာ</p>
+        <p id="taiwan-date" class="muted">Taiwan အချိန်ဖြင့် နေ့စဉ်သတင်း ၁၀ ပုဒ်</p>
       </div>
-      <div class="topbar-actions">
+      <nav class="topbar-actions" aria-label="စာမျက်နှာ ရွေးချယ်ရန်">
+        <a class="secondary-button nav-link nav-active" href="/" aria-current="page">ယနေ့သတင်း</a>
+        <a class="secondary-button nav-link" href="/translated">ဘာသာပြန်ပြီး</a>
         <a class="secondary-button nav-link" href="/school">ကျောင်းသတင်း</a>
-        <a class="secondary-button nav-link" href="/translated">ဘာသာပြန်ပြီးသတင်းများ</a>
-        <button id="refresh-button" class="secondary-button" type="button">သတင်းအသစ် ရယူမည်</button>
-      </div>
+        <button id="refresh-button" class="primary-button" type="button">သတင်းအသစ် ရယူမည်</button>
+      </nav>
     </header>
 
     <section class="reminder-panel" aria-labelledby="reminder-title">

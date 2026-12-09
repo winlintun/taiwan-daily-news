@@ -221,6 +221,19 @@ async function loadTranslatedPage(article, buttonElement, containerElement) {
     setRead(article.id, true);
   } catch (error) {
     translatingPageIds.delete(article.id);
+    if (article.summary && /[\u1000-\u109f]/.test(article.summary)) {
+      const fallbackPayload = {
+        url: article.url,
+        translated_title: article.title,
+        paragraphs: [article.summary],
+        cached: true,
+        translator_model: article.translator_model || "Saved Translation",
+      };
+      translatedPages.set(article.id, fallbackPayload);
+      expandedPageIds.add(article.id);
+      setRead(article.id, true);
+      return;
+    }
     containerElement.replaceChildren(
       makeElement("p", "translation-note", `${error.message} — မူရင်းသတင်းလင့်ခ်တွင် တိုက်ရိုက်ဖတ်နိုင်ပါသည်။`)
     );

@@ -11,16 +11,17 @@
 <body>
   <div class="app-shell">
     <header class="topbar">
-      <div>
-        <p class="context-line">SAVED TRANSLATIONS ARCHIVE</p>
+      <div class="brand-block">
+        <p class="context-line">SAVED TRANSLATIONS</p>
         <h1>ဘာသာပြန်ပြီးသတင်းများ</h1>
-        <p class="muted">Database ထဲတွင် သိမ်းဆည်းထားသော နောက်ဆုံးသတင်း ၂၀ ပုဒ်ကို အချိန်မရွေး ပြန်ဖတ်နိုင်ပါသည်။</p>
+        <p class="muted">PostgreSQL / SQLite ထဲတွင် သိမ်းဆည်းထားသော မြန်မာဘာသာပြန်သတင်းများ</p>
       </div>
-      <div class="topbar-actions">
-        <a class="secondary-button nav-link" href="/">ယနေ့သတင်းများ</a>
+      <nav class="topbar-actions" aria-label="စာမျက်နှာ ရွေးချယ်ရန်">
+        <a class="secondary-button nav-link" href="/">ယနေ့သတင်း</a>
+        <a class="secondary-button nav-link nav-active" href="/translated" aria-current="page">ဘာသာပြန်ပြီး</a>
         <a class="secondary-button nav-link" href="/school">ကျောင်းသတင်း</a>
-        <button id="reload-translated-button" class="secondary-button" type="button">ပြန်လည်စစ်ဆေးမည်</button>
-      </div>
+        <button id="reload-translated-button" class="primary-button" type="button">ပြန်လည်စစ်ဆေးမည်</button>
+      </nav>
     </header>
 
     <main class="archive-main">

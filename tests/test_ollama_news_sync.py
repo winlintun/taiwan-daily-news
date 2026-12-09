@@ -609,6 +609,61 @@ class OllamaNewsSyncTests(unittest.TestCase):
 
         asyncio.run(exercise_refresh())
 
+    def test_translated_page_includes_ollama_news_and_reader_returns_burmese_only(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from taiwan_daily.app import create_app
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "translated_view.sqlite3")
+                storage.save_ollama_news(
+                    [
+                        {
+                            "url": "https://example.com.tw/rss-only-1",
+                            "article_id": "rss-1",
+                            "original_title": "台灣科技新聞",
+                            "translated_title": "ထိုင်ဝမ် နည်းပညာ သတင်း",
+                            "original_summary": "台灣半導體新進展。",
+                            "translated_summary": "ထိုင်ဝမ် တစ်ပိုင်းလျှပ်ကူးပစ္စည်း တိုးတက်မှုအသစ်။",
+                            "source": "CNA",
+                            "category": "tech",
+                            "published_at": "2026-12-10T01:00:00+00:00",
+                            "provider": "Google News RSS",
+                            "translator_model": "gemma4:12b",
+                        }
+                    ]
+                )
+                storage.save_translated_page(
+                    url="https://example.com.tw/mixed-1",
+                    language="my",
+                    original_title="混合段落新聞",
+                    translated_title="မြန်မာဘာသာပြန် ခေါင်းစဉ်",
+                    original_content="第一段中文\n\n第二段中文",
+                    translated_content="မြန်မာဘာသာပြန် ပထမစာပိုဒ်။\n\n第二段中文",
+                    translator_model="gemma4:12b",
+                )
+
+                service = NewsService(storage=storage)
+                # 1. /api/news/translated should include BOTH translated_pages AND ollama_translated_news
+                archive = service.get_translated_posts(limit=20)
+                urls = [p["url"] for p in archive["posts"]]
+                self.assertIn("https://example.com.tw/rss-only-1", urls)
+                self.assertIn("https://example.com.tw/mixed-1", urls)
+
+                # 2. translate_source_page should return ONLY Burmese translated paragraphs (no raw Chinese)
+                page_data = await service.translate_source_page("https://example.com.tw/mixed-1")
+                self.assertEqual(page_data["paragraphs"], ["မြန်မာဘာသာပြန် ပထမစာပိုဒ်။"])
+
+                # 3. Redesign check: sticky topbar & active nav across /, /translated, /school
+                client = TestClient(create_app(news_service=service))
+                for route in ("/", "/translated", "/school"):
+                    resp = client.get(route)
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn('aria-current="page"', resp.text)
+
+        asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()

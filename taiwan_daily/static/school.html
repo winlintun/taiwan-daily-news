@@ -11,16 +11,17 @@
 <body>
   <div class="app-shell">
     <header class="topbar">
-      <div>
-        <p class="context-line">國立臺中科技大學 · 資訊工程系 · 大學一年級 · 班級：資工-2</p>
+      <div class="brand-block">
+        <p class="context-line">國立臺中科技大學 · 資訊工程系 · 資工-2</p>
         <h1>ကျောင်းသတင်းနှင့် ကြေငြာချက်များ</h1>
-        <p class="muted">課程 (ဘာသာရပ်) · 學費 (ကျောင်းလခ) · 宿舍 / 宿舍加點 (အဆောင်) · 獎學金 (ပညာသင်ဆု) · 活動 (လှုပ်ရှားမှု)</p>
+        <p class="muted">課程 · 學費 · 宿舍 / 宿舍加點 · 獎學金 · 活動</p>
       </div>
-      <div class="topbar-actions">
-        <a class="secondary-button nav-link" href="/">ယနေ့သတင်းများ</a>
-        <a class="secondary-button nav-link" href="/translated">ဘာသာပြန်ပြီးသတင်းများ</a>
-        <button id="refresh-school-button" class="secondary-button" type="button">သတင်းအသစ် ရယူမည်</button>
-      </div>
+      <nav class="topbar-actions" aria-label="စာမျက်နှာ ရွေးချယ်ရန်">
+        <a class="secondary-button nav-link" href="/">ယနေ့သတင်း</a>
+        <a class="secondary-button nav-link" href="/translated">ဘာသာပြန်ပြီး</a>
+        <a class="secondary-button nav-link nav-active" href="/school" aria-current="page">ကျောင်းသတင်း</a>
+        <button id="refresh-school-button" class="primary-button" type="button">သတင်းအသစ် ရယူမည်</button>
+      </nav>
     </header>
 
     <section class="school-links-bar" aria-label="ကျောင်းတရားဝင်လင့်ခ်များ">
@@ -82,8 +83,7 @@
     </main>
 
     <footer>
-      <p>國立臺中科技大學 (NUTC) &amp; 資訊工程系 (CSIE) တရားဝင် Website မှ ကြေငြာချက်များကို စုစည်းဖော်ပြထားပါသည်။ Facebook ကြေငြာချက်များအတွက် အပေါ်ရှိ Facebook Page လင့်ခ်မှ တိုက်ရိုက်ကြည့်နိုင်ပါသည်။</p>
-      <p><a href="/">ပင်မစာမျက်နှာသို့ ပြန်သွားရန်</a></p>
+      <p>國立臺中科技大學 (NUTC) &amp; 資訊工程系 (CSIE) တရားဝင် Website မှ ကြေငြာချက်များကို စုစည်းဖော်ပြထားပါသည်။</p>
     </footer>
   </div>
 </body>
