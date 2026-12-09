@@ -790,6 +790,104 @@ class OllamaNewsSyncTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_ollama_cli_syncs_local_sqlite_page_to_postgres_when_missing_in_postgres(self) -> None:
+        from scripts.translate_news_ollama import translate_and_save_latest_news
+
+        llm_calls = {"count": 0}
+
+        class FakePostgresMissingPage:
+            def __init__(self) -> None:
+                self.saved_news: list[dict[str, object]] = []
+                self.saved_pages: list[dict[str, object]] = []
+
+            def list_ollama_news(
+                self, limit: int = 200, language: str = "my"
+            ) -> list[dict[str, object]]:
+                del limit, language
+                return [
+                    {
+                        "url": "https://example.com.tw/nutc-1",
+                        "title": "ကျောင်းသားရေးရာဌာန - ကျောင်းလခလျှော့ပေါ့",
+                        "summary": "",
+                    }
+                ]
+
+            def has_translated_pages(self, urls: list[str], language: str = "my") -> set[str]:
+                del urls, language
+                return set()  # Missing in PostgreSQL!
+
+            def save_ollama_news(
+                self, items: list[dict[str, object]], language: str = "my"
+            ) -> int:
+                del language
+                self.saved_news.extend(items)
+                return len(items)
+
+            def save_translated_page(self, **kwargs: object) -> bool:
+                self.saved_pages.append(dict(kwargs))
+                return True
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(200, json={"data": [{"id": "gemma4:12b"}]})
+            if request.url.path.endswith("/v1/chat/completions"):
+                llm_calls["count"] += 1
+                return httpx.Response(200, json={"choices": [{"message": {"content": "unused"}}]})
+            return httpx.Response(404)
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "sync_pg.sqlite3")
+                storage.save_translated_page(
+                    url="https://example.com.tw/nutc-1",
+                    language="my",
+                    original_title="生輔組-學雜費減免",
+                    translated_title="ကျောင်းသားရေးရာဌာန - ကျောင်းလခလျှော့ပေါ့",
+                    original_content="學雜費減免申請說明。",
+                    translated_content="ကျောင်းလခလျှော့ပေါ့ခွင့် လျှောက်ထားပုံ အသေးစိတ်။",
+                    translator_model="gemma4:12b",
+                )
+                pg_store = FakePostgresMissingPage()
+                sample_articles = [
+                    Article(
+                        id="nutc-1",
+                        title="生輔組-學雜費減免",
+                        original_title="生輔組-學雜費減免",
+                        summary="",
+                        original_summary="",
+                        url="https://example.com.tw/nutc-1",
+                        source="學生事務處 (學務處)",
+                        source_url="https://student.nutc.edu.tw",
+                        category="student",
+                        category_label="ကျောင်းသား",
+                        published_at=datetime(2026, 12, 10, 0, 0, tzinfo=UTC),
+                    )
+                ]
+                service = NewsService(storage=storage)
+                service._fetch_articles = AsyncMock(  # type: ignore[method-assign]
+                    return_value=(sample_articles, [], "Google News RSS")
+                )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    report = await translate_and_save_latest_news(
+                        endpoint="http://127.0.0.1:9931/v1",
+                        model="gemma4:12b",
+                        limit=1,
+                        cooldown_seconds=0.0,
+                        news_service=service,
+                        sqlite_storage=storage,
+                        postgres_store=pg_store,
+                        client=client,
+                    )
+
+                self.assertEqual(llm_calls["count"], 0)
+                self.assertEqual(report["pages_saved_postgres"], 1)
+                self.assertEqual(len(pg_store.saved_pages), 1)
+                self.assertEqual(len(pg_store.saved_news), 1)
+                self.assertIn("ကျောင်းလခ", str(pg_store.saved_news[0]["translated_summary"]))
+
+        asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()

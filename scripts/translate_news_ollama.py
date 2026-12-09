@@ -199,27 +199,45 @@ async def translate_and_save_latest_news(
         _emit(f"[Ollama Translate] Fetched {total} articles via {provider}")
 
         existing_news_by_url: dict[str, dict[str, Any]] = {}
-        existing_page_urls: set[str] = set()
+        pg_news_urls: set[str] = set()
+        pg_page_urls: set[str] = set()
+        sqlite_page_urls: set[str] = set()
+        pg_reachable = False
         if not force:
             selected_urls = [_normal_url(a.url) for a in selected if a.url]
-            for store in (pg_store, storage):
-                if store is None:
-                    continue
-                lister = getattr(store, "list_ollama_news", None)
-                if callable(lister):
+            if pg_store is not None:
+                pg_lister = getattr(pg_store, "list_ollama_news", None)
+                if callable(pg_lister):
                     try:
-                        for row in lister(limit=200, language="my"):
+                        for row in pg_lister(limit=200, language="my"):
                             key = _normal_url(str(row.get("url") or ""))
-                            if key and key not in existing_news_by_url:
+                            if key:
+                                pg_news_urls.add(key)
                                 existing_news_by_url[key] = row
+                        pg_reachable = True
                     except (RuntimeError, OSError, ValueError, TypeError):
-                        pass
-                has_pages = getattr(store, "has_translated_pages", None)
-                if callable(has_pages) and selected_urls:
+                        pg_reachable = False
+                pg_has = getattr(pg_store, "has_translated_pages", None)
+                if callable(pg_has) and selected_urls and pg_reachable:
                     try:
-                        existing_page_urls.update(has_pages(selected_urls, "my"))
+                        pg_page_urls.update(pg_has(selected_urls, "my"))
                     except (RuntimeError, OSError, ValueError, TypeError):
                         pass
+            sqlite_lister = getattr(storage, "list_ollama_news", None)
+            if callable(sqlite_lister):
+                try:
+                    for row in sqlite_lister(limit=200, language="my"):
+                        key = _normal_url(str(row.get("url") or ""))
+                        if key and key not in existing_news_by_url:
+                            existing_news_by_url[key] = row
+                except (RuntimeError, OSError, ValueError, TypeError):
+                    pass
+            sqlite_has = getattr(storage, "has_translated_pages", None)
+            if callable(sqlite_has) and selected_urls:
+                try:
+                    sqlite_page_urls.update(sqlite_has(selected_urls, "my"))
+                except (RuntimeError, OSError, ValueError, TypeError):
+                    pass
 
         translated_rows: list[dict[str, Any]] = []
         pages_saved_sqlite = 0
@@ -229,11 +247,94 @@ async def translate_and_save_latest_news(
         for idx, article in enumerate(selected, start=1):
             article_key = _normal_url(article.url)
             existing_row = None if force else existing_news_by_url.get(article_key)
-            has_existing_page = (not force) and (article_key in existing_page_urls)
-            if existing_row is not None and (not translate_source_pages or has_existing_page):
+            in_target_news = (
+                (article_key in pg_news_urls)
+                if (pg_reachable and not force)
+                else (existing_row is not None)
+            )
+            in_target_pages = (
+                (article_key in pg_page_urls)
+                if (pg_reachable and not force)
+                else (not force and article_key in sqlite_page_urls)
+            )
+            if in_target_news and (not translate_source_pages or in_target_pages):
                 skipped_existing += 1
                 _emit(f"[{idx}/{total}] Already translated (skipped): {article.original_title}")
                 continue
+
+            # If local SQLite already has the full translated page but PostgreSQL is missing it,
+            # sync directly to PostgreSQL without calling Ollama again.
+            if (
+                not force
+                and translate_source_pages
+                and pg_reachable
+                and pg_store is not None
+                and article_key in sqlite_page_urls
+                and article_key not in pg_page_urls
+            ):
+                cached_sqlite_page = storage.get_translated_page(article_key, "my")
+                if cached_sqlite_page is not None:
+                    pg_page_saver = getattr(pg_store, "save_translated_page", None)
+                    if callable(pg_page_saver):
+                        try:
+                            if pg_page_saver(
+                                url=article_key,
+                                language="my",
+                                original_title=cached_sqlite_page["original_title"]
+                                or article.original_title,
+                                translated_title=cached_sqlite_page["translated_title"]
+                                or str((existing_row or {}).get("title") or article.original_title),
+                                original_content=cached_sqlite_page["original_content"],
+                                translated_content=cached_sqlite_page["translated_content"],
+                                translator_model=cached_sqlite_page["translator_model"]
+                                or active_model,
+                            ):
+                                pages_saved_postgres += 1
+                                _emit(
+                                    f"[{idx}/{total}] Synced saved page SQLite -> PostgreSQL: "
+                                    f"{article.original_title}"
+                                )
+                        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                            _emit(
+                                f"[{idx}/{total}] PostgreSQL page sync failed ({type(exc).__name__})"
+                            )
+                    first_burmese = next(
+                        (
+                            p.strip()
+                            for p in cached_sqlite_page["translated_content"].split("\n\n")
+                            if p.strip()
+                        ),
+                        "",
+                    )
+                    first_orig = next(
+                        (
+                            p.strip()
+                            for p in cached_sqlite_page["original_content"].split("\n\n")
+                            if p.strip()
+                        ),
+                        "",
+                    )
+                    translated_rows.append(
+                        {
+                            "url": article.url,
+                            "article_id": article.id,
+                            "original_title": article.original_title,
+                            "translated_title": cached_sqlite_page["translated_title"]
+                            or str((existing_row or {}).get("title") or article.original_title),
+                            "original_summary": (article.original_summary or "").strip()
+                            or first_orig,
+                            "translated_summary": str((existing_row or {}).get("summary") or "").strip()
+                            or first_burmese,
+                            "source": article.source,
+                            "category": article.category,
+                            "published_at": article.published_at.isoformat(),
+                            "provider": provider,
+                            "translator_model": cached_sqlite_page["translator_model"]
+                            or active_model,
+                            "translated_at": now_iso,
+                        }
+                    )
+                    continue
 
             if existing_row is not None and str(existing_row.get("title") or "").strip():
                 translated_title = str(existing_row["title"]).strip()
