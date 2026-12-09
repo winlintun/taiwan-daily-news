@@ -8,7 +8,8 @@ import asyncio
 import logging
 import os
 import sys
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -96,11 +97,16 @@ async def translate_and_save_latest_news(
     sqlite_storage: SQLiteStorage | None = None,
     postgres_store: Any | None = None,
     client: httpx.AsyncClient | None = None,
+    progress_callback: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch latest Taiwan news, translate via local Ollama, and save to SQLite & PostgreSQL."""
     load_dotenv_file(ROOT_DIR / ".env")
     storage = sqlite_storage or SQLiteStorage(ROOT_DIR / "instance" / "taiwan_daily.sqlite3")
     service = news_service or NewsService(storage=storage)
+
+    def _emit(message: str) -> None:
+        if progress_callback is not None:
+            progress_callback(message)
 
     pg_store = postgres_store
     if pg_store is None:
@@ -111,6 +117,7 @@ async def translate_and_save_latest_news(
     async def _run(active_client: httpx.AsyncClient) -> dict[str, Any]:
         active_model = (model or "").strip() or await detect_ollama_model(active_client, endpoint)
         completions_url = _normalize_completions_endpoint(endpoint)
+        _emit(f"[Ollama Translate] Model: {active_model} | Endpoint: {completions_url}")
         translator = LocalLlamaTranslator(
             active_client,
             endpoint=completions_url,
@@ -120,28 +127,43 @@ async def translate_and_save_latest_news(
             retry_delay_seconds=retry_delay_seconds,
         )
 
+        _emit("[Ollama Translate] Fetching latest Taiwan news...")
         raw_articles, errors, provider = await service._fetch_articles(active_client)
         selected = select_latest_articles(raw_articles, limit=max(1, int(limit)))
+        total = len(selected)
+        _emit(f"[Ollama Translate] Fetched {total} articles via {provider}")
 
         translated_rows: list[dict[str, Any]] = []
         now_iso = datetime.now(UTC).isoformat()
-        for article in selected:
+        for idx, article in enumerate(selected, start=1):
+            _emit(f"[{idx}/{total}] Translating title: {article.original_title}")
+            started = time.monotonic()
             try:
                 translated_title = await translator(article.original_title)
             except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
                 logger.warning("Title translation skipped for %s: %s", article.id, type(exc).__name__)
+                _emit(f"[{idx}/{total}] SKIPPED title ({type(exc).__name__})")
                 continue
+            elapsed = time.monotonic() - started
+            _emit(f"[{idx}/{total}] Title OK ({elapsed:.1f}s): {translated_title}")
+
             translated_summary = ""
             original_summary = (article.original_summary or "").strip()
             if original_summary:
                 if cooldown_seconds > 0:
                     await asyncio.sleep(cooldown_seconds)
+                _emit(f"[{idx}/{total}] Translating summary...")
+                sum_started = time.monotonic()
                 try:
                     translated_summary = await translator(original_summary)
                 except (httpx.HTTPError, OSError, TimeoutError, ValueError, TypeError) as exc:
                     logger.warning(
                         "Summary translation skipped for %s: %s", article.id, type(exc).__name__
                     )
+                    _emit(f"[{idx}/{total}] Summary skipped ({type(exc).__name__})")
+                else:
+                    sum_elapsed = time.monotonic() - sum_started
+                    _emit(f"[{idx}/{total}] Summary OK ({sum_elapsed:.1f}s)")
             if cooldown_seconds > 0:
                 await asyncio.sleep(cooldown_seconds)
             translated_rows.append(
@@ -161,6 +183,9 @@ async def translate_and_save_latest_news(
                 }
             )
 
+        _emit(
+            f"[Ollama Translate] Saving {len(translated_rows)}/{total} translated articles to SQLite & PostgreSQL..."
+        )
         sqlite_saved = storage.save_ollama_news(translated_rows, language="my")
         postgres_saved = 0
         postgres_error = ""
@@ -241,13 +266,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Cooldown seconds between Ollama requests to prevent proxy 502 spikes (default: 0.5)",
     )
     parser.add_argument(
+        "--rss-only",
+        action="store_true",
+        help="Skip WorldNewsAPI (avoids HTTP 402 quota warning) and fetch directly from Google News RSS",
+    )
+    parser.add_argument(
         "--sqlite-path",
         default=str(ROOT_DIR / "instance" / "taiwan_daily.sqlite3"),
         help="SQLite backup database path",
     )
     args = parser.parse_args(argv)
 
+    def _print_progress(message: str) -> None:
+        print(message, flush=True)
+
     storage = SQLiteStorage(Path(args.sqlite_path))
+    service = NewsService(storage=storage)
+    if args.rss_only:
+        service.world_news_api_key = ""
     report = asyncio.run(
         translate_and_save_latest_news(
             endpoint=str(args.endpoint),
@@ -257,7 +293,9 @@ def main(argv: list[str] | None = None) -> int:
             timeout_seconds=args.timeout,
             max_retries=args.retries,
             cooldown_seconds=args.cooldown,
+            news_service=service,
             sqlite_storage=storage,
+            progress_callback=_print_progress,
         )
     )
     print(f"[Ollama Translate] Model: {report['model']}")

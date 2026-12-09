@@ -327,6 +327,66 @@ class OllamaNewsSyncTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_ollama_cli_emits_live_translation_progress_lines(self) -> None:
+        from scripts.translate_news_ollama import translate_and_save_latest_news
+
+        progress_lines: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/models"):
+                return httpx.Response(200, json={"data": [{"id": "qwen3:8b"}]})
+            if request.url.path.endswith("/v1/chat/completions"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {"message": {"content": "ထိုင်ဝမ် နေ့စဉ်သတင်း တိုက်ရိုက်ဘာသာပြန်"}}
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage = SQLiteStorage(Path(tmpdir) / "live_progress.sqlite3")
+                sample_articles = [
+                    Article(
+                        id="tw-live-1",
+                        title="台灣半導體最新消息",
+                        original_title="台灣半導體最新消息",
+                        summary="重點摘要。",
+                        original_summary="重點摘要。",
+                        url="https://example.com.tw/live-1",
+                        source="CNA",
+                        source_url="https://example.com.tw",
+                        category="tech",
+                        category_label="နည်းပညာ",
+                        published_at=datetime(2026, 12, 10, 0, 0, tzinfo=UTC),
+                    )
+                ]
+                service = NewsService(storage=storage)
+                service._fetch_articles = AsyncMock(  # type: ignore[method-assign]
+                    return_value=(sample_articles, [], "Google News RSS")
+                )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    await translate_and_save_latest_news(
+                        endpoint="http://127.0.0.1:9931/v1",
+                        model="qwen3:8b",
+                        limit=10,
+                        cooldown_seconds=0.0,
+                        news_service=service,
+                        sqlite_storage=storage,
+                        client=client,
+                        progress_callback=progress_lines.append,
+                    )
+
+        asyncio.run(exercise())
+        joined = "\n".join(progress_lines)
+        self.assertIn("[1/1]", joined)
+        self.assertIn("Google News RSS", joined)
+        self.assertIn("ထိုင်ဝမ် နေ့စဉ်သတင်း တိုက်ရိုက်ဘာသာပြန်", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
